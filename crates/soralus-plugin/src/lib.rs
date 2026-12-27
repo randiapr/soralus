@@ -591,19 +591,56 @@ mod tests {
                 unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32) -> *const c_void,
         }
 
-        // Big-endian macOS/Linux COM IIDs matching vst3_ara_proxy.cpp
-        let icomp_iid: [u8; 16] = [
-            0xE8, 0x31, 0xFF, 0x31, 0xF2, 0xD5, 0x43, 0x01, 0x92, 0x8E, 0xBB, 0xEE, 0x25, 0x69,
-            0x78, 0x02,
-        ];
-        let ara_mf_iid: [u8; 16] = [
-            0xDB, 0x2A, 0x16, 0x69, 0xFA, 0xFD, 0x42, 0xA5, 0xA8, 0x2F, 0x86, 0x4F, 0x7B, 0x68,
-            0x72, 0xEA,
-        ];
-        let ara_ep2_iid: [u8; 16] = [
-            0xCD, 0x9A, 0x59, 0x13, 0xC9, 0xEB, 0x46, 0xD7, 0x96, 0xCA, 0x53, 0xAD, 0xD1, 0xDB,
-            0x89, 0xF5,
-        ];
+        const fn make_iid(l1: u32, l2: u32, l3: u32, l4: u32) -> [u8; 16] {
+            #[cfg(target_os = "windows")]
+            {
+                [
+                    (l1 & 0xFF) as u8,
+                    ((l1 >> 8) & 0xFF) as u8,
+                    ((l1 >> 16) & 0xFF) as u8,
+                    ((l1 >> 24) & 0xFF) as u8,
+                    ((l2 >> 16) & 0xFF) as u8,
+                    ((l2 >> 24) & 0xFF) as u8,
+                    (l2 & 0xFF) as u8,
+                    ((l2 >> 8) & 0xFF) as u8,
+                    ((l3 >> 24) & 0xFF) as u8,
+                    ((l3 >> 16) & 0xFF) as u8,
+                    ((l3 >> 8) & 0xFF) as u8,
+                    (l3 & 0xFF) as u8,
+                    ((l4 >> 24) & 0xFF) as u8,
+                    ((l4 >> 16) & 0xFF) as u8,
+                    ((l4 >> 8) & 0xFF) as u8,
+                    (l4 & 0xFF) as u8,
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                [
+                    ((l1 >> 24) & 0xFF) as u8,
+                    ((l1 >> 16) & 0xFF) as u8,
+                    ((l1 >> 8) & 0xFF) as u8,
+                    (l1 & 0xFF) as u8,
+                    ((l2 >> 24) & 0xFF) as u8,
+                    ((l2 >> 16) & 0xFF) as u8,
+                    ((l2 >> 8) & 0xFF) as u8,
+                    (l2 & 0xFF) as u8,
+                    ((l3 >> 24) & 0xFF) as u8,
+                    ((l3 >> 16) & 0xFF) as u8,
+                    ((l3 >> 8) & 0xFF) as u8,
+                    (l3 & 0xFF) as u8,
+                    ((l4 >> 24) & 0xFF) as u8,
+                    ((l4 >> 16) & 0xFF) as u8,
+                    ((l4 >> 8) & 0xFF) as u8,
+                    (l4 & 0xFF) as u8,
+                ]
+            }
+        }
+
+        // Platform-correct COM IIDs (mixed-endian on Windows, big-endian on macOS/Linux)
+        // matching `MAKE_IID` in `vst3_ara_proxy.cpp`.
+        let icomp_iid = make_iid(0xE831_FF31, 0xF2D5_4301, 0x928E_BBEE, 0x2569_7802);
+        let ara_mf_iid = make_iid(0xDB2A_1669, 0xFAFD_42A5, 0xA82F_864F, 0x7B68_72EA);
+        let ara_ep2_iid = make_iid(0xCD9A_5913, 0xC9EB_46D7, 0x96CA_53AD, 0xD1DB_89F5);
 
         unsafe {
             let factory = _vst3_ara_export::GetPluginFactory();
