@@ -1,21 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Core host-agnostic audio model, tempo map, YIN pitch-to-blob analyzer,
-//! lock-free pitch-shifting renderer, and standalone audio decoder for Soralus.
+//! Core host-agnostic audio model, tempo map, pure-Rust spectral DSP engine
+//! (Melodic, Percussive, and Polyphonic DNA Direct Note Access), lock-free
+//! harmonic/formant/residual renderer, and standalone audio decoder for Soralus.
 
 pub mod analysis;
+pub mod dsp;
 pub mod io;
 pub mod model;
 pub mod shared;
 pub mod synth;
 
-pub use analysis::{AnalysisConfig, analyze_audio_source};
+pub use analysis::{
+    AnalysisConfig, AnalysisResult, analyze_audio_source, analyze_audio_source_full,
+    apply_analysis_result,
+};
 pub use io::{AudioLoadError, load_audio_file};
 pub use model::{
-    AnalysisStatus, AraRoleSummary, AraStatusSnapshot, AudioModificationData, AudioModificationId,
-    AudioSourceData, AudioSourceId, EditTool, NoteBlob, NoteBlobEdit, NoteBlobId,
-    PlaybackRegionData, PlaybackRegionId, RenderBlob, RenderPlan, RenderRegion, SoralusDocument,
-    TempoMap, TempoPoint, TimeSignaturePoint, midi_to_note_name,
+    AlgorithmMode, AnalysisStatus, AraRoleSummary, AraStatusSnapshot, AudioModificationData,
+    AudioModificationId, AudioSourceData, AudioSourceId, BlobKind, EditTool, HarmonicFrame,
+    HarmonicTrack, NoteBlob, NoteBlobEdit, NoteBlobId, PitchCorrectionSettings, PlaybackRegionData,
+    PlaybackRegionId, RenderBlob, RenderPlan, RenderRegion, SibilanceSpan, SoralusDocument,
+    TempoMap, TempoPoint, TimeSignaturePoint, VocalInputType, midi_to_note_name,
 };
-pub use shared::{AudioCommand, SoralusSharedState};
+pub use shared::{AudioCommand, SoralusSharedState, TRANSFER_CHUNK_FRAMES, TransferChunk};
 pub use synth::RenderEngine;

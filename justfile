@@ -83,22 +83,26 @@ build-mcp:
 # Build all standalone, DAW plugin format, and MCP targets
 build-all: build-standalone build-vst3 build-au build-aax build-clap build-mcp
 
-# --- DAW Packaging & Validation (requires `cargo install cargo-truce`) ---
+# --- DAW Packaging & Validation ---
+
+# Ensure cargo-truce matching the workspace truce version is installed
+_ensure-truce:
+    @command -v cargo-truce >/dev/null 2>&1 || cargo install cargo-truce --version 7.0.2 --locked
 
 # Bundle VST3 and AU v2 into target/bundles/
-bundle:
+bundle: _ensure-truce
     cargo truce build --vst3 --au2
 
 # Bundle VST3, AU v2, and CLAP into target/bundles/
-bundle-all:
+bundle-all: _ensure-truce
     cargo truce build --vst3 --au2 --clap
 
 # Bundle AAX (requires AAX_SDK_PATH environment variable)
-bundle-aax:
+bundle-aax: _ensure-truce
     cargo truce build --aax
 
 # Build and install VST3 + AU v2 into system/user macOS plugin directories
-install-daw:
+install-daw: _ensure-truce
     cargo truce install --vst3 --au2
 
 # Validate installed macOS AU v2 bundle with Apple's auval
@@ -106,7 +110,7 @@ validate-au:
     auval -v aufx Srlu Srlu
 
 # Run full cargo-truce format validation (auval / pluginval / clap-validator)
-validate:
+validate: _ensure-truce
     cargo truce validate
 
 # Clean Cargo build artifacts

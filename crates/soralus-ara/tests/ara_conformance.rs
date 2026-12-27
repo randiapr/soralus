@@ -152,8 +152,10 @@ fn ara2_host_syncs_timeline_tempo_audio_and_archives_without_realtime_transfer()
             blob_id: 1,
             pitch_offset_semitones: 3.0,
             fine_cents: -12.0,
+            formant_shift_semitones: 2.5,
             time_offset_samples: 120,
             gain_db: 2.5,
+            muted: false,
         },
     );
     let store_filter = session
@@ -186,6 +188,8 @@ fn ara2_host_syncs_timeline_tempo_audio_and_archives_without_realtime_transfer()
             .expect("restored blob edit");
         assert!((edit.pitch_offset_semitones - 3.0).abs() < 1e-6);
         assert!((edit.fine_cents - (-12.0)).abs() < 1e-6);
+        assert!((edit.formant_shift_semitones - 2.5).abs() < 1e-6);
+        assert!(!edit.muted);
         assert_eq!(edit.time_offset_samples, 120);
     });
 
@@ -259,8 +263,10 @@ fn ara_cloned_modification_preserves_and_isolates_edits() {
             blob_id: 1,
             pitch_offset_semitones: 4.0,
             fine_cents: 0.0,
+            formant_shift_semitones: 0.0,
             time_offset_samples: 0,
             gain_db: 0.0,
+            muted: false,
         },
     );
 
@@ -289,8 +295,10 @@ fn ara_cloned_modification_preserves_and_isolates_edits() {
             blob_id: 1,
             pitch_offset_semitones: 7.0,
             fine_cents: 0.0,
+            formant_shift_semitones: -3.0,
             time_offset_samples: 0,
             gain_db: 0.0,
+            muted: true,
         },
     );
     shared.read_document(|d| {

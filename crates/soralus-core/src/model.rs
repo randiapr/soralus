@@ -1,3 +1,4 @@
+use crate::dsp::{ENVELOPE_BINS, MAX_HARMONICS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,6 +21,123 @@ pub enum AnalysisStatus {
     Ready,
 }
 
+/// Core Soralus vocal deconstruction & resynthesis algorithm mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlgorithmMode {
+    /// Monophonic lead vocals: harmonic/sibilance separation, vocal overtone & formant
+    /// modeling, and perceptually weighted musical pitch center.
+    #[default]
+    Melodic,
+    /// Rhythmic vocals, rap cadences, beatboxing & vocal chops: spectral-flux + HFC onset
+    /// slicing preserving sharp vocal consonant/breath transients.
+    Percussive,
+    /// Polyphonic vocal harmonies, stacked backing vocals & choir stems: Direct Note Access (DNA)
+    /// multi-F0 separation and shared-overtone partitioning for per-voice vocal editing.
+    PolyphonicDna,
+}
+
+impl AlgorithmMode {
+    /// Short display label for compact DAW toolbars.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Melodic => "Lead",
+            Self::Percussive => "Rhythm",
+            Self::PolyphonicDna => "DNA",
+        }
+    }
+}
+
+/// Classification of an individual [`NoteBlob`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobKind {
+    #[default]
+    Melodic,
+    Polyphonic,
+    Percussive,
+}
+
+/// Vocal pitch-detector input type setting the listening frequency range so Soralus avoids
+/// octave overtone glitches and low room rumble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocalInputType {
+    /// Full vocal tessitura (`75 Hz .. 1150 Hz`, D#2–D6) for general singing voices.
+    #[default]
+    Voice,
+    /// Alto & Tenor range (`100 Hz .. 900 Hz`, G2–A5).
+    AltoTenor,
+    /// Soprano & high lead vocals (`165 Hz .. 1250 Hz`, E3–D#6) — rejects low room rumble.
+    Soprano,
+    /// Low Male / Bass-Baritone (`65 Hz .. 520 Hz`, C2–C5) — rejects high octave glitches.
+    LowMale,
+}
+
+impl VocalInputType {
+    /// Listening `(min_hz, max_hz)` bounds for pitch and DNA analysis.
+    #[must_use]
+    pub const fn frequency_range_hz(self) -> (f32, f32) {
+        match self {
+            Self::Voice => (75.0, 1150.0),
+            Self::AltoTenor => (100.0, 900.0),
+            Self::Soprano => (165.0, 1250.0),
+            Self::LowMale => (65.0, 520.0),
+        }
+    }
+
+    /// Display label for DAW toolbars and selectors.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Voice => "Voice",
+            Self::AltoTenor => "Alto-Tenor",
+            Self::Soprano => "Soprano",
+            Self::LowMale => "Low Male",
+        }
+    }
+}
+
+/// Real-time vocal pitch-correction knob state consumed lock-free by [`crate::RenderEngine`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PitchCorrectionSettings {
+    /// Global pitch-center correction amount (`0.0..=1.0`, `0%..=100%`).
+    pub pitch_center: f32,
+    /// Retune Speed in milliseconds (`0.0..=400.0` ms): `0–15 ms` hard-tune, `20–50 ms` pop/R&B, `60–150+ ms` natural.
+    pub retune_speed_ms: f32,
+    /// Humanize (`0.0..=1.0`, `0%..=100%`): fast pitch landing on onset, slower tracking on sustain.
+    pub humanize: f32,
+    /// Flex-Tune / Natural Vibrato (`0.0..=1.0`, `0%..=100%`): lets natural vibrato & bends swing above/below target.
+    pub flex_tune: f32,
+    /// Global Formant (Throat Length) shift in semitones (`-12.0..=+12.0`).
+    pub formant_shift_semitones: f32,
+}
+
+impl Default for PitchCorrectionSettings {
+    fn default() -> Self {
+        Self {
+            pitch_center: 0.0,
+            retune_speed_ms: 40.0,
+            humanize: 0.35,
+            flex_tune: 0.25,
+            formant_shift_semitones: 0.0,
+        }
+    }
+}
+
+impl PitchCorrectionSettings {
+    /// Convenience constructor setting pitch center and global formant shift with musical defaults.
+    #[must_use]
+    pub fn with_pitch_and_formant(pitch_center: f32, formant_shift_semitones: f32) -> Self {
+        Self {
+            pitch_center: pitch_center.clamp(0.0, 1.0),
+            formant_shift_semitones: formant_shift_semitones.clamp(-12.0, 12.0),
+            ..Self::default()
+        }
+    }
+}
+
 /// Active manipulation tool in the piano-roll editor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EditTool {
@@ -27,6 +145,60 @@ pub enum EditTool {
     Pitch,
     Timing,
     Gain,
+    Formant,
+}
+
+/// Detected unpitched vocal / sibilant span ("S", "SH", "T", "K", plosives, breaths)
+/// kept unshifted in the residual bed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SibilanceSpan {
+    pub start_sample: usize,
+    pub duration_samples: usize,
+    /// Normalized sibilance intensity (`0.0..=1.0`).
+    pub intensity: f32,
+}
+
+/// Per-frame harmonic overtone & formant spectral-envelope model for one note blob.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HarmonicFrame {
+    /// Instantaneous fundamental frequency in Hz.
+    pub f0_hz: f32,
+    /// Voiced harmonic weight (`0.0..=1.0`, fading to `0.0` during unpitched consonants).
+    pub voiced_weight: f32,
+    /// Stereo pan estimate (`-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+    pub pan: f32,
+    /// Linear amplitudes of harmonics `k = 1..=MAX_HARMONICS`.
+    pub amplitudes: [f32; MAX_HARMONICS],
+    /// Zero-phase center phases (radians) of harmonics `k = 1..=MAX_HARMONICS`.
+    pub phases: [f32; MAX_HARMONICS],
+    /// Smooth 32-bin log-frequency spectral/formant envelope (`60 Hz..=16 kHz`).
+    pub envelope: [f32; ENVELOPE_BINS],
+}
+
+impl Default for HarmonicFrame {
+    fn default() -> Self {
+        Self {
+            f0_hz: 0.0,
+            voiced_weight: 0.0,
+            pan: 0.0,
+            amplitudes: [0.0; MAX_HARMONICS],
+            phases: [0.0; MAX_HARMONICS],
+            envelope: [1e-6; ENVELOPE_BINS],
+        }
+    }
+}
+
+/// Immutable per-blob harmonic partial & formant model shared via `Arc` with the RT renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HarmonicTrack {
+    pub hop_size: usize,
+    pub window_size: usize,
+    pub sample_rate: f32,
+    /// Frame-by-frame harmonic overtones and formant envelopes covering the blob.
+    pub frames: Vec<HarmonicFrame>,
+    /// Exact unedited per-channel harmonic waveform extracted for bit-transparent identity playback
+    /// (`residual + sum_n orig_harmonic_channels == source`).
+    pub orig_harmonic_channels: Vec<Vec<f32>>,
 }
 
 /// Tempo point synced from an ARA 2 `MusicalContext` or standalone tempo bar.
@@ -205,11 +377,19 @@ pub struct AudioSourceData {
     pub sample_rate: f64,
     /// Planar channel buffers (`channels[ch][sample]`), wrapped in `Arc` for zero-copy RT sharing.
     pub channels: Arc<Vec<Vec<f32>>>,
+    /// Exact unpitched / sibilant / noise residual (`orig - sum_n orig_harmonics`), kept at natural pitch.
+    pub residual: Arc<Vec<Vec<f32>>>,
+    /// Active deconstruction algorithm applied to this audio source.
+    pub algorithm: AlgorithmMode,
+    /// Vocal input type frequency range used during pitch/DNA detection.
+    pub input_type: VocalInputType,
     /// Downsampled min/max peak pairs (256 samples per bucket) for fast waveform rendering.
     pub peak_cache: Arc<Vec<(f32, f32)>>,
     pub analysis_status: AnalysisStatus,
-    /// Base detected note blobs from pitch/onset analysis on this source.
+    /// Base detected note blobs from pitch/DNA/onset analysis on this source.
     pub detected_blobs: Vec<NoteBlob>,
+    /// Detected sibilance/unpitched regions ("S", "T", "K", breaths) for UI visualization.
+    pub sibilance_regions: Vec<SibilanceSpan>,
 }
 
 impl AudioSourceData {
@@ -220,6 +400,7 @@ impl AudioSourceData {
     #[must_use]
     pub fn new(id: AudioSourceId, name: String, sample_rate: f64, channels: Vec<Vec<f32>>) -> Self {
         let peaks = Self::compute_peaks(&channels);
+        let shared_channels = Arc::new(channels);
         Self {
             id,
             name,
@@ -228,10 +409,14 @@ impl AudioSourceData {
             } else {
                 44100.0
             },
-            channels: Arc::new(channels),
+            residual: Arc::clone(&shared_channels),
+            channels: shared_channels,
+            algorithm: AlgorithmMode::default(),
+            input_type: VocalInputType::default(),
             peak_cache: Arc::new(peaks),
             analysis_status: AnalysisStatus::Pending,
             detected_blobs: Vec::new(),
+            sibilance_regions: Vec::new(),
         }
     }
 
@@ -294,20 +479,35 @@ pub struct NoteBlob {
     pub start_sample: usize,
     /// Original duration in samples.
     pub duration_samples: usize,
-    /// Detected median pitch in fractional MIDI note units (A4 = 69.0).
+    /// Detected perceptual musical pitch center in fractional MIDI note units (A4 = 69.0).
     pub detected_midi: f32,
     /// User pitch shift in semitones (can be fractional or integer).
     pub pitch_offset_semitones: f32,
     /// Fine pitch offset in cents (`-100.0..=100.0`).
     pub fine_cents: f32,
+    /// Per-blob formant shift in semitones (`-12.0..=+12.0`).
+    #[serde(default)]
+    pub formant_shift_semitones: f32,
     /// User horizontal timing shift in samples relative to `start_sample`.
     pub time_offset_samples: i64,
     /// Per-blob level trim in decibels (`-24.0..=+12.0`).
     pub gain_db: f32,
+    /// True if this individual vocal note blob is muted (ideal for isolating singers in Vocal DNA mode).
+    #[serde(default)]
+    pub muted: bool,
     /// Normalized peak RMS envelope (`0.0..=1.0`) used to scale visual blob thickness.
     pub rms_level: f32,
+    /// Average sibilance / unpitched energy ratio (`0.0..=1.0`) across this note.
+    #[serde(default)]
+    pub sibilance_ratio: f32,
+    /// Blob algorithm classification (`Melodic`, `Polyphonic`, or `Percussive`).
+    #[serde(default)]
+    pub kind: BlobKind,
     /// Frame-by-frame fractional MIDI pitch curve inside this note blob.
     pub pitch_contour: Vec<f32>,
+    /// Extracted harmonic partial & formant envelope model for true harmonic resynthesis.
+    #[serde(skip)]
+    pub harmonic_track: Option<Arc<HarmonicTrack>>,
 }
 
 impl NoteBlob {
@@ -327,13 +527,22 @@ impl NoteBlob {
         2.0_f32.powf(total_semitones / 12.0)
     }
 
-    /// True if the user has modified pitch, timing, or gain away from defaults.
+    /// Effective formant shift ratio combining per-blob and global DAW-automatable formant shift.
+    #[must_use]
+    pub fn formant_ratio(&self, global_formant_shift: f32) -> f32 {
+        let total = (self.formant_shift_semitones + global_formant_shift).clamp(-24.0, 24.0);
+        2.0_f32.powf(total / 12.0)
+    }
+
+    /// True if the user has modified pitch, formant, timing, gain, or mute away from defaults.
     #[must_use]
     pub fn is_edited(&self) -> bool {
         self.pitch_offset_semitones.abs() > 1e-4
             || self.fine_cents.abs() > 1e-3
+            || self.formant_shift_semitones.abs() > 1e-4
             || self.time_offset_samples != 0
             || self.gain_db.abs() > 1e-3
+            || self.muted
     }
 
     /// Snap this blob's pitch directly to the nearest exact semitone (zeroing drift).
@@ -347,8 +556,24 @@ impl NoteBlob {
     pub fn reset_edits(&mut self) {
         self.pitch_offset_semitones = 0.0;
         self.fine_cents = 0.0;
+        self.formant_shift_semitones = 0.0;
         self.time_offset_samples = 0;
         self.gain_db = 0.0;
+        self.muted = false;
+    }
+
+    /// Build a [`NoteBlobEdit`] capturing this blob's current edit fields.
+    #[must_use]
+    pub const fn to_edit(&self) -> NoteBlobEdit {
+        NoteBlobEdit {
+            blob_id: self.id,
+            pitch_offset_semitones: self.pitch_offset_semitones,
+            fine_cents: self.fine_cents,
+            formant_shift_semitones: self.formant_shift_semitones,
+            time_offset_samples: self.time_offset_samples,
+            gain_db: self.gain_db,
+            muted: self.muted,
+        }
     }
 }
 
@@ -358,8 +583,12 @@ pub struct NoteBlobEdit {
     pub blob_id: NoteBlobId,
     pub pitch_offset_semitones: f32,
     pub fine_cents: f32,
+    #[serde(default)]
+    pub formant_shift_semitones: f32,
     pub time_offset_samples: i64,
     pub gain_db: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// Per-modification edit container (maps onto ARA `AudioModification`).
@@ -432,8 +661,10 @@ impl SoralusDocument {
                 if let Some(edit) = modification.edits.get(&blob.id) {
                     blob.pitch_offset_semitones = edit.pitch_offset_semitones;
                     blob.fine_cents = edit.fine_cents;
+                    blob.formant_shift_semitones = edit.formant_shift_semitones;
                     blob.time_offset_samples = edit.time_offset_samples;
                     blob.gain_db = edit.gain_db;
+                    blob.muted = edit.muted;
                 }
                 blob
             })
@@ -464,19 +695,26 @@ impl SoralusDocument {
                 .effective_blobs_for_modification(modification.id)
                 .into_iter()
                 .map(|b| RenderBlob {
+                    id: b.id,
                     start_sample: b.start_sample,
                     duration_samples: b.duration_samples,
                     detected_midi: b.detected_midi,
                     pitch_offset_semitones: b.pitch_offset_semitones,
                     fine_cents: b.fine_cents,
+                    formant_shift_semitones: b.formant_shift_semitones,
                     time_offset_samples: b.time_offset_samples,
                     gain_linear: 10.0_f32.powf(b.gain_db / 20.0),
+                    muted: b.muted,
+                    kind: b.kind,
+                    harmonic_track: b.harmonic_track,
                 })
                 .collect();
             render_regions.push(RenderRegion {
                 region: *region,
+                algorithm: source.algorithm,
                 source_sample_rate: source.sample_rate,
                 channels: Arc::clone(&source.channels),
+                residual: Arc::clone(&source.residual),
                 blobs,
             });
         }
@@ -488,15 +726,20 @@ impl SoralusDocument {
 }
 
 /// Compact RT-safe blob descriptor inside [`RenderPlan`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RenderBlob {
+    pub id: NoteBlobId,
     pub start_sample: usize,
     pub duration_samples: usize,
     pub detected_midi: f32,
     pub pitch_offset_semitones: f32,
     pub fine_cents: f32,
+    pub formant_shift_semitones: f32,
     pub time_offset_samples: i64,
     pub gain_linear: f32,
+    pub muted: bool,
+    pub kind: BlobKind,
+    pub harmonic_track: Option<Arc<HarmonicTrack>>,
 }
 
 impl RenderBlob {
@@ -509,14 +752,23 @@ impl RenderBlob {
             self.pitch_offset_semitones + self.fine_cents / 100.0 + center_correction;
         2.0_f32.powf(total_semitones / 12.0)
     }
+
+    /// Effective formant shift ratio combining per-blob and global DAW-automatable formant shift.
+    #[must_use]
+    pub fn formant_ratio(&self, global_formant_shift: f32) -> f32 {
+        let total = (self.formant_shift_semitones + global_formant_shift).clamp(-24.0, 24.0);
+        2.0_f32.powf(total / 12.0)
+    }
 }
 
 /// Immutable region snapshot consumed by the real-time audio thread.
 #[derive(Clone, Debug)]
 pub struct RenderRegion {
     pub region: PlaybackRegionData,
+    pub algorithm: AlgorithmMode,
     pub source_sample_rate: f64,
     pub channels: Arc<Vec<Vec<f32>>>,
+    pub residual: Arc<Vec<Vec<f32>>>,
     pub blobs: Vec<RenderBlob>,
 }
 
@@ -634,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn note_blob_pitch_snap_ratio_and_reset() {
+    fn note_blob_pitch_formant_mute_and_reset() {
         let mut blob = NoteBlob {
             id: 1,
             source_id: 1,
@@ -643,29 +895,47 @@ mod tests {
             detected_midi: 69.25,
             pitch_offset_semitones: 0.0,
             fine_cents: 0.0,
+            formant_shift_semitones: 0.0,
             time_offset_samples: 0,
             gain_db: 0.0,
+            muted: false,
             rms_level: 0.7,
+            sibilance_ratio: 0.05,
+            kind: BlobKind::Melodic,
             pitch_contour: vec![69.25; 8],
+            harmonic_track: None,
         };
 
         assert!(!blob.is_edited());
         assert!((blob.effective_midi() - 69.25).abs() < 1e-5);
-        // Full global pitch center pulls 69.25 down by -0.25 semitones toward 69.0.
         let centered_ratio = blob.pitch_ratio(1.0);
         assert!((centered_ratio - 2.0_f32.powf(-0.25 / 12.0)).abs() < 1e-5);
 
-        blob.snap_to_nearest_semitone();
+        blob.formant_shift_semitones = 7.0;
         assert!(blob.is_edited());
+        assert!((blob.formant_ratio(5.0) - 2.0).abs() < 1e-5);
+
+        blob.muted = true;
+        blob.snap_to_nearest_semitone();
         assert!((blob.effective_midi() - 69.0).abs() < 1e-5);
 
-        // Octave up (+12 semitones) doubles frequency ratio.
         blob.pitch_offset_semitones = 12.0;
         blob.fine_cents = 0.0;
         assert!((blob.pitch_ratio(0.0) - 2.0).abs() < 1e-5);
 
         blob.reset_edits();
         assert!(!blob.is_edited());
+        assert!(!blob.muted);
+        assert!((blob.formant_shift_semitones).abs() < 1e-6);
         assert!((blob.effective_midi() - 69.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn note_blob_edit_v1_json_deserializes_with_defaults() {
+        let v1 = r#"{"blob_id":3,"pitch_offset_semitones":2.0,"fine_cents":-5.0,"time_offset_samples":120,"gain_db":1.0}"#;
+        let parsed: NoteBlobEdit = serde_json::from_str(v1).expect("parse v1 edit");
+        assert_eq!(parsed.blob_id, 3);
+        assert!((parsed.formant_shift_semitones).abs() < 1e-6);
+        assert!(!parsed.muted);
     }
 }

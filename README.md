@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/soralus-icon.png" alt="Soralus Vocal Audio Editor Icon" width="128" height="128" />
+</p>
+
 # soralus
 
-ARA 2 Note-Based Audio Editing Software in Rust (`egui` + `truce` + `ara2-bridge`).
+ARA 2 Vocal-Focused Note-Based Audio Editing Software in Rust (`egui` + `truce` + `ara2-bridge`).
 
 Runs **Standalone** or inside DAWs (**AU v2**, **VST3**, **AAX**, and **CLAP**) with **ARA 2.3** support so compatible hosts share timeline, tempo, musical context, and random-access audio data directly without real-time audio transfer.
 

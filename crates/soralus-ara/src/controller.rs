@@ -12,9 +12,10 @@ use ara2_bridge::plugin::{
 };
 use ara2_bridge::sys::kARAContentTypeNotes;
 use soralus_core::{
-    AnalysisConfig, AnalysisStatus, AraRoleSummary, AraStatusSnapshot, AudioModificationData,
-    AudioModificationId, AudioSourceData, AudioSourceId, PlaybackRegionData, PlaybackRegionId,
-    SoralusSharedState, TempoPoint, TimeSignaturePoint, analyze_audio_source,
+    AlgorithmMode, AnalysisConfig, AnalysisStatus, AraRoleSummary, AraStatusSnapshot,
+    AudioModificationData, AudioModificationId, AudioSourceData, AudioSourceId, PlaybackRegionData,
+    PlaybackRegionId, SoralusSharedState, TempoPoint, TimeSignaturePoint,
+    analyze_audio_source_full, apply_analysis_result,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -230,9 +231,13 @@ impl SoralusAraModel {
             AudioSourceData::new(state.id, state.name.clone(), state.sample_rate, channels);
         source_data.analysis_status = AnalysisStatus::Analyzing(0.0);
 
-        let blobs = analyze_audio_source(&source_data, AnalysisConfig::default(), |_| {});
-        source_data.detected_blobs = blobs;
-        source_data.analysis_status = AnalysisStatus::Ready;
+        let algorithm = AlgorithmMode::default();
+        let result = analyze_audio_source_full(
+            &source_data,
+            AnalysisConfig::for_algorithm(algorithm),
+            |_| {},
+        );
+        apply_analysis_result(&mut source_data, algorithm, result);
         state.samples_loaded = true;
 
         self.shared.write_document(|doc| {
@@ -597,6 +602,9 @@ impl ContentProvider for SoralusContentProvider {
             for src in doc.sources.values() {
                 let sr = src.sample_rate.max(1.0);
                 for blob in &src.detected_blobs {
+                    if blob.muted {
+                        continue;
+                    }
                     let midi = blob.effective_midi();
                     let hz = 440.0_f32 * 2.0_f32.powf((midi - 69.0) / 12.0);
                     let pitch = midi.round() as i32;
