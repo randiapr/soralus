@@ -38,7 +38,7 @@ jobs:
             truce_flags: '--vst3 --clap'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -55,7 +55,7 @@ jobs:
 
       - name: Cache cargo-truce CLI
         id: cache-truce
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-truce*
           key: ${{ runner.os }}-cargo-truce-${{ env.TRUCE_CLI_VERSION }}
@@ -139,7 +139,7 @@ jobs:
           Compress-Archive -Path target\release\soralus-mcp.exe -DestinationPath "dist\soralus-$tag-$os-mcp.zip" -Force
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.artifact_os }}
           path: dist/*
@@ -158,7 +158,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
