@@ -21,7 +21,7 @@ env:
 jobs:
   fmt-and-clippy:
     name: Format & Clippy
-    runs-on: macos-15
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,15 +42,15 @@ jobs:
       - name: Run Clippy (pedantic, deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  test:
-    name: Test (${{ matrix.name }})
+  test-and-build:
+    name: Test & Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS
-            os: macos-15
+            os: macos-latest
           - name: Windows
             os: windows-latest
     steps:
@@ -67,29 +67,6 @@ jobs:
 
       - name: Run all workspace tests
         run: cargo test --workspace
-
-  build-targets:
-    name: Build Formats (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS
-            os: macos-15
-          - name: Windows
-            os: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
 
       - name: Build Standalone binary
         run: cargo build -p soralus-plugin --features standalone --bin soralus-standalone
@@ -114,13 +91,12 @@ jobs:
     name: All Checks Passed
     runs-on: ubuntu-latest
     if: always()
-    needs: [fmt-and-clippy, test, build-targets]
+    needs: [fmt-and-clippy, test-and-build]
     steps:
       - name: Verify all mandatory CI jobs succeeded
         run: |
           if [ "${{ needs.fmt-and-clippy.result }}" != "success" ] || \
-             [ "${{ needs.test.result }}" != "success" ] || \
-             [ "${{ needs.build-targets.result }}" != "success" ]; then
+             [ "${{ needs.test-and-build.result }}" != "success" ]; then
             echo "One or more mandatory CI checks failed."
             exit 1
           fi
