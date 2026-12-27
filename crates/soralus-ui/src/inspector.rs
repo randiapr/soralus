@@ -1,9 +1,9 @@
 use crate::{Palette, SoralusEditorUi};
 use egui::{Align, Color32, FontId, Layout, RichText, Vec2};
-use soralus_core::{AraStatusSnapshot, NoteBlobEdit, SoralusSharedState, midi_to_note_name};
+use soralus_core::{AraStatusSnapshot, SoralusSharedState, midi_to_note_name};
 
-const INSPECTOR_COL_GAP: f32 = 12.0;
-const MAX_DOC_NAME_CHARS: usize = 16;
+const INSPECTOR_COL_GAP: f32 = 8.0;
+const MAX_DOC_NAME_CHARS: usize = 14;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
@@ -33,25 +33,44 @@ pub(crate) fn draw_inspector_bar(
     shared: &SoralusSharedState,
     ara: &AraStatusSnapshot,
     pitch_center: f32,
+    global_formant: f32,
 ) -> InspectorLayoutMetrics {
-    let (src_count, reg_count, blob_count) = shared.read_document(|doc| {
+    let (src_count, reg_count, blob_count, algo) = shared.read_document(|doc| {
         let blobs: usize = doc.sources.values().map(|s| s.detected_blobs.len()).sum();
-        (doc.sources.len(), doc.regions.len(), blobs)
+        let algo = doc
+            .sources
+            .values()
+            .next()
+            .map_or(soralus_core::AlgorithmMode::Melodic, |s| s.algorithm);
+        (doc.sources.len(), doc.regions.len(), blobs, algo)
     });
+
+    let inner_rect = ui.max_rect();
+    let total_w = inner_rect.width().max(0.0);
+    let compact = total_w < 1040.0;
+
     let doc_label = if ara.connected {
-        truncate_label(&ara.document_name, MAX_DOC_NAME_CHARS)
+        truncate_label(
+            &ara.document_name,
+            if compact { 8 } else { MAX_DOC_NAME_CHARS },
+        )
     } else {
         "Local".to_owned()
     };
-    let diag_text = format!("{doc_label} | {src_count} src · {reg_count} rgn · {blob_count} notes");
+    let diag_text = if compact {
+        format!("{doc_label} · {blob_count}n · {}", algo.short_label())
+    } else {
+        format!(
+            "{doc_label} | {src_count} src · {reg_count} rgn · {blob_count} notes · {}",
+            algo.short_label()
+        )
+    };
 
-    let diag_font = FontId::proportional(11.0);
+    let diag_font = FontId::proportional(10.5);
     let diag_galley =
         ui.painter()
             .layout_no_wrap(diag_text.clone(), diag_font, Palette::TEXT_MUTED);
-    let inner_rect = ui.max_rect();
-    let total_w = inner_rect.width().max(0.0);
-    let right_w = (diag_galley.size().x + 6.0).min(total_w * 0.45);
+    let right_w = (diag_galley.size().x + 6.0).min(total_w * 0.36);
     let left_w = (total_w - right_w - INSPECTOR_COL_GAP).max(0.0);
 
     let left_rect =
@@ -67,7 +86,10 @@ pub(crate) fn draw_inspector_bar(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().item_spacing = Vec2::new(if compact { 4.0 } else { 6.0 }, 4.0);
+            if compact {
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+            }
 
             if let Some((mod_id, blob_id)) = editor.selected {
                 let selected_info = shared.read_document(|doc| {
@@ -82,65 +104,117 @@ pub(crate) fn draw_inspector_bar(
 
                 if let Some((mut blob, sr)) = selected_info {
                     ui.label(
-                        RichText::new(format!("Note {}", midi_to_note_name(blob.effective_midi())))
+                        RichText::new(midi_to_note_name(blob.effective_midi()))
                             .color(Palette::ACCENT_CYAN)
                             .strong(),
                     );
                     ui.separator();
 
                     let mut changed = false;
-                    ui.label(RichText::new("Pitch").color(Palette::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(if compact { "P" } else { "Pitch" })
+                            .color(Palette::TEXT_MUTED),
+                    );
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut blob.pitch_offset_semitones)
                                 .range(-24.0..=24.0)
                                 .speed(0.1)
-                                .suffix(" st"),
+                                .suffix("st"),
                         )
+                        .on_hover_text("Note pitch offset (semitones)")
                         .changed();
 
-                    ui.label(RichText::new("Fine").color(Palette::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(if compact { "¢" } else { "Fine" })
+                            .color(Palette::TEXT_MUTED),
+                    );
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut blob.fine_cents)
                                 .range(-100.0..=100.0)
                                 .speed(1.0)
-                                .suffix(" ¢"),
+                                .suffix("¢"),
                         )
+                        .on_hover_text("Fine pitch offset (cents)")
+                        .changed();
+
+                    ui.label(
+                        RichText::new(if compact { "F" } else { "Fmt" }).color(Palette::TEXT_MUTED),
+                    );
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut blob.formant_shift_semitones)
+                                .range(-12.0..=12.0)
+                                .speed(0.1)
+                                .suffix("st"),
+                        )
+                        .on_hover_text("Per-note formant shift (semitones)")
                         .changed();
 
                     let mut offset_ms = blob.time_offset_samples as f64 * 1000.0 / sr;
-                    ui.label(RichText::new("Time").color(Palette::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(if compact { "T" } else { "Time" })
+                            .color(Palette::TEXT_MUTED),
+                    );
                     if ui
                         .add(
                             egui::DragValue::new(&mut offset_ms)
                                 .range(-2000.0..=2000.0)
                                 .speed(1.0)
-                                .suffix(" ms"),
+                                .suffix("ms"),
                         )
+                        .on_hover_text("Timing offset (milliseconds)")
                         .changed()
                     {
                         blob.time_offset_samples = (offset_ms * sr / 1000.0).round() as i64;
                         changed = true;
                     }
 
-                    ui.label(RichText::new("Gain").color(Palette::TEXT_MUTED));
+                    ui.label(
+                        RichText::new(if compact { "G" } else { "Gain" })
+                            .color(Palette::TEXT_MUTED),
+                    );
                     changed |= ui
                         .add(
                             egui::DragValue::new(&mut blob.gain_db)
                                 .range(-24.0..=12.0)
                                 .speed(0.2)
-                                .suffix(" dB"),
+                                .suffix("dB"),
                         )
+                        .on_hover_text("Note gain trim (dB)")
                         .changed();
 
-                    if ui.button("Snap").clicked() {
+                    let mute_resp = ui
+                        .selectable_label(
+                            blob.muted,
+                            RichText::new(if compact { "M" } else { "Mute" }).color(
+                                if blob.muted {
+                                    Palette::PLAYHEAD
+                                } else {
+                                    Color32::from_rgb(215, 220, 232)
+                                },
+                            ),
+                        )
+                        .on_hover_text(
+                            "Mute this vocal note (M) — isolates individual singers in Vocal DNA mode",
+                        );
+                    if mute_resp.clicked() {
+                        blob.muted = !blob.muted;
+                        changed = true;
+                    }
+
+                    if ui
+                        .button(if compact { "Snp" } else { "Snap" })
+                        .on_hover_text("Snap note to nearest semitone (S)")
+                        .clicked()
+                    {
                         blob.snap_to_nearest_semitone();
                         changed = true;
                     }
                     if ui
-                        .button("Reset")
-                        .on_hover_text("Reset selected note edits")
+                        .button(if compact { "Rst" } else { "Reset" })
+                        .on_hover_text("Reset selected note edits (Del)")
                         .clicked()
                     {
                         blob.reset_edits();
@@ -148,17 +222,10 @@ pub(crate) fn draw_inspector_bar(
                     }
 
                     if changed {
-                        shared.upsert_blob_edit(
-                            mod_id,
-                            NoteBlobEdit {
-                                blob_id: blob.id,
-                                pitch_offset_semitones: blob.pitch_offset_semitones,
-                                fine_cents: blob.fine_cents,
-                                time_offset_samples: blob.time_offset_samples,
-                                gain_db: blob.gain_db,
-                            },
-                        );
-                        shared.audition_blob(mod_id, blob.id, pitch_center);
+                        shared.upsert_blob_edit(mod_id, blob.to_edit());
+                        if !blob.muted {
+                            shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
+                        }
                     }
                 }
             } else {
@@ -166,12 +233,12 @@ pub(crate) fn draw_inspector_bar(
                 if let Some(msg) = banner_text {
                     ui.label(RichText::new(msg).color(Color32::from_rgb(200, 210, 225)));
                 } else {
-                    ui.label(
-                        RichText::new(
-                            "Click a blob to audition • Drag to edit • Double-click to snap pitch",
-                        )
-                        .color(Palette::TEXT_MUTED),
-                    );
+                    let tip = if compact {
+                        "Click blob • Drag to edit • Right-click menu • Alt=Fine"
+                    } else {
+                        "Click to audition • Drag to edit • Right-click menu • 1-4 tools • M mute"
+                    };
+                    ui.label(RichText::new(tip).color(Palette::TEXT_MUTED));
                 }
             }
 
@@ -187,7 +254,7 @@ pub(crate) fn draw_inspector_bar(
             ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
             ui.label(
                 RichText::new(diag_text)
-                    .size(11.0)
+                    .size(10.5)
                     .color(Palette::TEXT_MUTED),
             );
         },

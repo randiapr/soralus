@@ -1,6 +1,8 @@
 //! Soralus multi-format audio plugin (Standalone, AU v2, VST3, AAX, CLAP) with ARA 2.3 & `egui`.
 
-use soralus_core::{RenderEngine, SoralusSharedState};
+use soralus_core::{
+    PitchCorrectionSettings, RenderEngine, SoralusSharedState, TRANSFER_CHUNK_FRAMES, TransferChunk,
+};
 use soralus_ui::{
     DEFAULT_EDITOR_SIZE, MAX_EDITOR_SIZE, MIN_EDITOR_SIZE, SoralusEditorUi, SoralusParamsBridge,
 };
@@ -26,12 +28,48 @@ pub struct SoralusParams {
 
     #[param(
         name = "Pitch Center",
-        range = "linear(0, 100)",
+        range = "linear(0, 1)",
         default = 0.0,
         unit = "%",
         smooth = "exp(10)"
     )]
     pub pitch_correction: FloatParam,
+
+    #[param(
+        name = "Retune Speed",
+        range = "linear(0, 400)",
+        default = 40.0,
+        unit = "ms",
+        smooth = "exp(10)"
+    )]
+    pub retune_speed: FloatParam,
+
+    #[param(
+        name = "Humanize",
+        range = "linear(0, 1)",
+        default = 0.35,
+        unit = "%",
+        smooth = "exp(10)"
+    )]
+    pub humanize: FloatParam,
+
+    #[param(
+        name = "Flex-Tune",
+        range = "linear(0, 1)",
+        default = 0.25,
+        unit = "%",
+        smooth = "exp(10)"
+    )]
+    pub flex_tune: FloatParam,
+
+    #[param(
+        name = "Formant Shift",
+        range = "linear(-12, 12)",
+        default = 0.0,
+        unit = "st",
+        smooth = "exp(10)"
+    )]
+    pub formant_shift: FloatParam,
 
     #[param(name = "Bypass", default = false, flags = "bypass")]
     pub bypass: BoolParam,
@@ -60,6 +98,22 @@ impl SoralusParamsBridge for SoralusParams {
         u32::from(P::PitchCorrection)
     }
 
+    fn retune_speed_param_id() -> u32 {
+        u32::from(P::RetuneSpeed)
+    }
+
+    fn humanize_param_id() -> u32 {
+        u32::from(P::Humanize)
+    }
+
+    fn flex_tune_param_id() -> u32 {
+        u32::from(P::FlexTune)
+    }
+
+    fn formant_shift_param_id() -> u32 {
+        u32::from(P::FormantShift)
+    }
+
     fn bypass_param_id() -> u32 {
         u32::from(P::Bypass)
     }
@@ -78,6 +132,7 @@ impl SoralusParamsBridge for SoralusParams {
 pub struct SoralusDspState {
     engine: RenderEngine,
     sample_rate: f64,
+    transfer_chunk: TransferChunk,
 }
 
 /// Plugin descriptor implementing `truce`'s `PluginLogic`.
@@ -94,6 +149,7 @@ impl PluginLogic for SoralusPlugin {
         SoralusDspState {
             engine: RenderEngine::new(44_100.0),
             sample_rate: 44_100.0,
+            transfer_chunk: TransferChunk::default(),
         }
     }
 
@@ -138,21 +194,54 @@ impl PluginLogic for SoralusPlugin {
         let transport = context.transport;
         let daw_playing = transport.playing;
         let daw_pos = transport.position_samples;
+        let transfer_armed = params.shared.is_transfer_armed();
+
+        // Capture incoming audio lock-free when Transfer is armed (FL Studio / non-ARA insert mode).
+        if transfer_armed && num_channels > 0 && num_frames > 0 {
+            let mut offset = 0usize;
+            while offset < num_frames {
+                let take = (num_frames - offset).min(TRANSFER_CHUNK_FRAMES);
+                state.transfer_chunk.num_channels = num_channels.min(2) as u8;
+                state.transfer_chunk.frames = take as u16;
+                state.transfer_chunk.daw_sample_pos = daw_pos + offset as i64;
+                {
+                    let (inp_l, _) = buffer.io(0);
+                    state.transfer_chunk.left[..take]
+                        .copy_from_slice(&inp_l[offset..offset + take]);
+                }
+                if num_channels >= 2 {
+                    let (inp_r, _) = buffer.io(1);
+                    state.transfer_chunk.right[..take]
+                        .copy_from_slice(&inp_r[offset..offset + take]);
+                } else {
+                    state.transfer_chunk.right[..take]
+                        .copy_from_slice(&state.transfer_chunk.left[..take]);
+                }
+                params.shared.push_transfer_chunk(state.transfer_chunk);
+                offset += take;
+            }
+        }
 
         for i in 0..num_frames {
             let gain = db_to_linear(params.output_gain.read());
-            let pitch_center = (params.pitch_correction.read() / 100.0).clamp(0.0, 1.0);
+            let settings = PitchCorrectionSettings {
+                pitch_center: params.pitch_correction.read().clamp(0.0, 1.0),
+                retune_speed_ms: params.retune_speed.read().clamp(0.0, 400.0),
+                humanize: params.humanize.read().clamp(0.0, 1.0),
+                flex_tune: params.flex_tune.read().clamp(0.0, 1.0),
+                formant_shift_semitones: params.formant_shift.read().clamp(-12.0, 12.0),
+            };
             for ch in 0..num_channels {
                 let (inp, out) = buffer.io(ch);
                 let is_last = ch + 1 == num_channels;
                 out[i] = state.engine.render_sample(
-                    daw_playing,
+                    daw_playing && !transfer_armed,
                     daw_pos,
                     i,
                     ch,
                     is_last,
                     inp[i],
-                    pitch_center,
+                    settings,
                     gain,
                 );
             }

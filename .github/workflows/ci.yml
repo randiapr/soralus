@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (pedantic, deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run all workspace tests
+        run: cargo test --workspace
+
+  build-targets:
+    name: Build Formats (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Standalone binary
+        run: cargo build -p soralus-plugin --features standalone --bin soralus-standalone
+
+      - name: Build VST3 plugin
+        run: cargo build -p soralus-plugin --no-default-features --features vst3
+
+      - name: Build CLAP plugin
+        run: cargo build -p soralus-plugin --no-default-features --features clap
+
+      - name: Build AAX plugin
+        run: cargo build -p soralus-plugin --no-default-features --features aax
+
+      - name: Build Audio Unit v2 plugin (macOS)
+        if: runner.os == 'macOS'
+        run: cargo build -p soralus-plugin --no-default-features --features au
+
+      - name: Build MCP server binary
+        run: cargo build -p soralus-mcp --bin soralus-mcp
+
+  all-checks-passed:
+    name: All Checks Passed
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [fmt-and-clippy, test, build-targets]
+    steps:
+      - name: Verify all mandatory CI jobs succeeded
+        run: |
+          if [ "${{ needs.fmt-and-clippy.result }}" != "success" ] || \
+             [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.build-targets.result }}" != "success" ]; then
+            echo "One or more mandatory CI checks failed."
+            exit 1
+          fi
+          echo "All mandatory CI checks passed."

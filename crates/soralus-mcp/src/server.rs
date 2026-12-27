@@ -6,8 +6,8 @@ use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use soralus_core::{
-    AudioCommand, AudioModificationId, NoteBlobEdit, NoteBlobId, RenderEngine, SoralusSharedState,
-    midi_to_note_name,
+    AlgorithmMode, AudioCommand, AudioModificationId, BlobKind, NoteBlobEdit, NoteBlobId,
+    PitchCorrectionSettings, RenderEngine, SoralusSharedState, VocalInputType, midi_to_note_name,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -23,10 +23,109 @@ pub struct SoralusMcpServer {
 // Tool parameter & output schemas
 // ---------------------------------------------------------------------------
 
+/// Engine algorithm mode exposed over MCP JSON schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAlgorithmMode {
+    #[default]
+    Melodic,
+    Percussive,
+    PolyphonicDna,
+}
+
+impl From<McpAlgorithmMode> for AlgorithmMode {
+    fn from(value: McpAlgorithmMode) -> Self {
+        match value {
+            McpAlgorithmMode::Melodic => Self::Melodic,
+            McpAlgorithmMode::Percussive => Self::Percussive,
+            McpAlgorithmMode::PolyphonicDna => Self::PolyphonicDna,
+        }
+    }
+}
+
+impl From<AlgorithmMode> for McpAlgorithmMode {
+    fn from(value: AlgorithmMode) -> Self {
+        match value {
+            AlgorithmMode::Melodic => Self::Melodic,
+            AlgorithmMode::Percussive => Self::Percussive,
+            AlgorithmMode::PolyphonicDna => Self::PolyphonicDna,
+        }
+    }
+}
+
+/// Detected blob classification exposed over MCP JSON schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpBlobKind {
+    #[default]
+    Melodic,
+    Polyphonic,
+    Percussive,
+}
+
+impl From<BlobKind> for McpBlobKind {
+    fn from(value: BlobKind) -> Self {
+        match value {
+            BlobKind::Melodic => Self::Melodic,
+            BlobKind::Polyphonic => Self::Polyphonic,
+            BlobKind::Percussive => Self::Percussive,
+        }
+    }
+}
+
+/// Vocal pitch-detector input type exposed over MCP JSON schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpVocalInputType {
+    #[default]
+    Voice,
+    AltoTenor,
+    Soprano,
+    LowMale,
+}
+
+impl From<McpVocalInputType> for VocalInputType {
+    fn from(value: McpVocalInputType) -> Self {
+        match value {
+            McpVocalInputType::Voice => Self::Voice,
+            McpVocalInputType::AltoTenor => Self::AltoTenor,
+            McpVocalInputType::Soprano => Self::Soprano,
+            McpVocalInputType::LowMale => Self::LowMale,
+        }
+    }
+}
+
+impl From<VocalInputType> for McpVocalInputType {
+    fn from(value: VocalInputType) -> Self {
+        match value {
+            VocalInputType::Voice => Self::Voice,
+            VocalInputType::AltoTenor => Self::AltoTenor,
+            VocalInputType::Soprano => Self::Soprano,
+            VocalInputType::LowMale => Self::LowMale,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LoadAudioFileParams {
     /// Absolute or workspace-relative path to a WAV, FLAC, MP3, OGG, or AIFF file.
     pub path: String,
+    /// Optional analysis algorithm (`melodic`, `percussive`, or `polyphonic_dna`). Defaults to `melodic`.
+    pub algorithm: Option<McpAlgorithmMode>,
+    /// Optional vocal input type (`voice`, `alto_tenor`, `soprano`, or `low_male`). Defaults to `voice`.
+    pub input_type: Option<McpVocalInputType>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetAlgorithmParams {
+    /// Target engine algorithm (`melodic`, `percussive`, or `polyphonic_dna`).
+    pub algorithm: McpAlgorithmMode,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetInputTypeParams {
+    /// Target vocal pitch-detector range (`voice`, `alto_tenor`, `soprano`, or `low_male`).
+    pub input_type: McpVocalInputType,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -45,10 +144,14 @@ pub struct EditNoteBlobParams {
     pub pitch_offset_semitones: Option<f32>,
     /// Fine pitch offset in cents (`-100.0..=100.0`). Omit to keep current value.
     pub fine_cents: Option<f32>,
+    /// Per-note formant shift in semitones (`-12.0..=12.0`). Omit to keep current value.
+    pub formant_shift_semitones: Option<f32>,
     /// Horizontal timing shift in milliseconds (`-2000.0..=2000.0`). Omit to keep current value.
     pub time_offset_ms: Option<f64>,
     /// Gain trim in decibels (`-24.0..=12.0`). Omit to keep current value.
     pub gain_db: Option<f32>,
+    /// Mute or unmute this individual vocal note (ideal for isolating singers inside Vocal DNA stacks).
+    pub muted: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -101,6 +204,14 @@ pub struct RenderWavParams {
     pub output_path: String,
     /// Optional global pitch-center strength (`0.0..=1.0`, default `0.0`).
     pub pitch_center: Option<f32>,
+    /// Optional Retune Speed in milliseconds (`0.0..=400.0`, default `40.0`).
+    pub retune_speed_ms: Option<f32>,
+    /// Optional Humanize amount (`0.0..=1.0`, default `0.35`).
+    pub humanize: Option<f32>,
+    /// Optional Flex-Tune / Natural Vibrato amount (`0.0..=1.0`, default `0.25`).
+    pub flex_tune: Option<f32>,
+    /// Optional global Formant (Throat Length) shift in semitones (`-12.0..=12.0`, default `0.0`).
+    pub formant_shift_semitones: Option<f32>,
     /// Optional output gain in dB (`-60.0..=12.0`, default `0.0`).
     pub output_gain_db: Option<f32>,
 }
@@ -109,6 +220,9 @@ pub struct RenderWavParams {
 pub struct SessionInfoOutput {
     pub document_name: String,
     pub ara_connected: bool,
+    pub algorithm: McpAlgorithmMode,
+    pub input_type: McpVocalInputType,
+    pub frequency_range_hz: [f32; 2],
     pub bpm: f64,
     pub time_signature: String,
     pub sample_rate: f64,
@@ -116,6 +230,7 @@ pub struct SessionInfoOutput {
     pub modification_count: usize,
     pub region_count: usize,
     pub total_note_blobs: usize,
+    pub sibilance_region_count: usize,
     pub duration_seconds: f64,
 }
 
@@ -123,16 +238,20 @@ pub struct SessionInfoOutput {
 pub struct NoteBlobSummary {
     pub modification_id: AudioModificationId,
     pub blob_id: NoteBlobId,
+    pub kind: McpBlobKind,
     pub note_name: String,
     pub detected_midi: f32,
     pub effective_midi: f32,
     pub pitch_offset_semitones: f32,
     pub fine_cents: f32,
+    pub formant_shift_semitones: f32,
     pub start_seconds: f64,
     pub duration_seconds: f64,
     pub start_beats: f64,
     pub time_offset_ms: f64,
     pub gain_db: f32,
+    pub muted: bool,
+    pub sibilance_ratio: f32,
     pub is_edited: bool,
 }
 
@@ -210,9 +329,29 @@ impl SoralusMcpServer {
                 .next()
                 .map_or_else(|| self.shared.sample_rate(), |s| s.sample_rate);
             let total_blobs: usize = doc.sources.values().map(|s| s.detected_blobs.len()).sum();
+            let sibilance_count: usize = doc
+                .sources
+                .values()
+                .map(|s| s.sibilance_regions.len())
+                .sum();
+            let algorithm = doc
+                .sources
+                .values()
+                .next()
+                .map_or(AlgorithmMode::Melodic, |s| s.algorithm)
+                .into();
+            let raw_input_type = doc
+                .sources
+                .values()
+                .next()
+                .map_or(VocalInputType::Voice, |s| s.input_type);
+            let (min_hz, max_hz) = raw_input_type.frequency_range_hz();
             SessionInfoOutput {
                 document_name: doc.name.clone(),
                 ara_connected: ara.connected,
+                algorithm,
+                input_type: raw_input_type.into(),
+                frequency_range_hz: [min_hz, max_hz],
                 bpm,
                 time_signature: format!("{num}/{den}"),
                 sample_rate: sr,
@@ -220,6 +359,7 @@ impl SoralusMcpServer {
                 modification_count: doc.modifications.len(),
                 region_count: doc.regions.len(),
                 total_note_blobs: total_blobs,
+                sibilance_region_count: sibilance_count,
                 duration_seconds: doc.total_duration_seconds(),
             }
         });
@@ -228,14 +368,20 @@ impl SoralusMcpServer {
 
     #[tool(
         name = "load_audio_file",
-        description = "Decode and analyze a local audio file (WAV, FLAC, MP3, OGG, AIFF) into editable note blobs using YIN pitch detection."
+        description = "Decode and analyze a local vocal audio file (WAV, FLAC, MP3, OGG, AIFF) into editable vocal blobs using Lead Vocal (melodic), Vocal Rhythm/Rap (percussive), or Vocal Harmony (polyphonic_dna) analysis."
     )]
     pub fn load_audio_file(
         &self,
-        Parameters(LoadAudioFileParams { path }): Parameters<LoadAudioFileParams>,
+        Parameters(LoadAudioFileParams {
+            path,
+            algorithm,
+            input_type,
+        }): Parameters<LoadAudioFileParams>,
     ) -> Result<Json<SessionInfoOutput>, McpError> {
+        let algo = algorithm.map_or(AlgorithmMode::Melodic, AlgorithmMode::from);
+        let inp = input_type.map_or(VocalInputType::Voice, VocalInputType::from);
         self.shared
-            .load_standalone_file(Path::new(&path))
+            .load_standalone_file_with_vocal(Path::new(&path), algo, inp)
             .map_err(|err| {
                 McpError::invalid_params(format!("failed to load audio file: {err}"), None)
             })?;
@@ -243,11 +389,44 @@ impl SoralusMcpServer {
     }
 
     #[tool(
+        name = "set_algorithm",
+        description = "Switch Soralus's vocal analysis algorithm (melodic = Lead Vocal, percussive = Vocal Rhythm/Rap, polyphonic_dna = Vocal Harmony DNA) and re-analyze all loaded vocal sources."
+    )]
+    pub fn set_algorithm(
+        &self,
+        Parameters(SetAlgorithmParams { algorithm }): Parameters<SetAlgorithmParams>,
+    ) -> Json<SessionInfoOutput> {
+        self.shared.set_algorithm_mode(algorithm.into());
+        self.get_session_info()
+    }
+
+    #[tool(
+        name = "set_input_type",
+        description = "Set the vocal pitch-detector Input Type (voice = 75-1150 Hz, alto_tenor = 100-900 Hz, soprano = 165-1250 Hz, low_male = 65-520 Hz) and re-analyze loaded vocal sources."
+    )]
+    pub fn set_input_type(
+        &self,
+        Parameters(SetInputTypeParams { input_type }): Parameters<SetInputTypeParams>,
+    ) -> Json<SessionInfoOutput> {
+        self.shared.set_input_type(input_type.into());
+        self.get_session_info()
+    }
+
+    #[tool(
         name = "load_demo_melody",
-        description = "Load Soralus's built-in synthetic 5-note melody (C4-E4-G4-A4-C5) and analyze it into note blobs for immediate testing."
+        description = "Load Soralus's built-in sung 5-note Lead Vocal phrase (C4-E4-G4-A4-C5 with vowel formants & breath) analyzed with Lead Vocal harmonic + sibilance modeling."
     )]
     pub fn load_demo_melody(&self) -> Json<SessionInfoOutput> {
         self.shared.load_demo_melody();
+        self.get_session_info()
+    }
+
+    #[tool(
+        name = "load_demo_vocal_harmony",
+        description = "Load Soralus's built-in 3-part Vocal Harmony trio (Baritone C3, Tenor G3, Alto E4 with vocal formants & breath onset) analyzed with Direct Note Access (DNA) vocal separation."
+    )]
+    pub fn load_demo_vocal_harmony(&self) -> Json<SessionInfoOutput> {
+        self.shared.load_demo_vocal_harmony();
         self.get_session_info()
     }
 
@@ -279,16 +458,20 @@ impl SoralusMcpServer {
                     out.push(NoteBlobSummary {
                         modification_id: mod_id,
                         blob_id: blob.id,
+                        kind: blob.kind.into(),
                         note_name: midi_to_note_name(eff),
                         detected_midi: blob.detected_midi,
                         effective_midi: eff,
                         pitch_offset_semitones: blob.pitch_offset_semitones,
                         fine_cents: blob.fine_cents,
+                        formant_shift_semitones: blob.formant_shift_semitones,
                         start_seconds: start_sec,
                         duration_seconds: dur_sec,
                         start_beats: doc.tempo_map.seconds_to_beats(start_sec.max(0.0)),
                         time_offset_ms: blob.time_offset_samples as f64 * 1000.0 / sr,
                         gain_db: blob.gain_db,
+                        muted: blob.muted,
+                        sibilance_ratio: blob.sibilance_ratio,
                         is_edited: blob.is_edited(),
                     });
                 }
@@ -332,24 +515,21 @@ impl SoralusMcpServer {
             if let Some(cents) = params.fine_cents {
                 blob.fine_cents = cents.clamp(-100.0, 100.0);
             }
+            if let Some(fmt) = params.formant_shift_semitones {
+                blob.formant_shift_semitones = fmt.clamp(-12.0, 12.0);
+            }
             if let Some(ms) = params.time_offset_ms {
                 blob.time_offset_samples = (ms.clamp(-2000.0, 2000.0) * sr / 1000.0).round() as i64;
             }
             if let Some(db) = params.gain_db {
                 blob.gain_db = db.clamp(-24.0, 12.0);
             }
+            if let Some(muted) = params.muted {
+                blob.muted = muted;
+            }
 
             if let Some(m) = doc.modifications.get_mut(&params.modification_id) {
-                m.edits.insert(
-                    blob.id,
-                    NoteBlobEdit {
-                        blob_id: blob.id,
-                        pitch_offset_semitones: blob.pitch_offset_semitones,
-                        fine_cents: blob.fine_cents,
-                        time_offset_samples: blob.time_offset_samples,
-                        gain_db: blob.gain_db,
-                    },
-                );
+                m.edits.insert(blob.id, blob.to_edit());
             }
             Ok(midi_to_note_name(blob.effective_midi()))
         });
@@ -405,8 +585,10 @@ impl SoralusMcpServer {
                             blob_id: blob.id,
                             pitch_offset_semitones: semitones,
                             fine_cents,
+                            formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: blob.time_offset_samples,
                             gain_db: blob.gain_db,
+                            muted: blob.muted,
                         },
                     );
                     tuned += 1;
@@ -457,8 +639,10 @@ impl SoralusMcpServer {
                             blob_id: blob.id,
                             pitch_offset_semitones: new_offset,
                             fine_cents: blob.fine_cents,
+                            formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: blob.time_offset_samples,
                             gain_db: blob.gain_db,
+                            muted: blob.muted,
                         },
                     );
                     moved += 1;
@@ -519,8 +703,10 @@ impl SoralusMcpServer {
                             blob_id: blob.id,
                             pitch_offset_semitones: blob.pitch_offset_semitones,
                             fine_cents: blob.fine_cents,
+                            formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: offset,
                             gain_db: blob.gain_db,
+                            muted: blob.muted,
                         },
                     );
                     quantized += 1;
@@ -627,7 +813,16 @@ impl SoralusMcpServer {
             ));
         }
 
-        let pitch_center = params.pitch_center.unwrap_or(0.0).clamp(0.0, 1.0);
+        let settings = PitchCorrectionSettings {
+            pitch_center: params.pitch_center.unwrap_or(0.0).clamp(0.0, 1.0),
+            retune_speed_ms: params.retune_speed_ms.unwrap_or(40.0).clamp(0.0, 400.0),
+            humanize: params.humanize.unwrap_or(0.35).clamp(0.0, 1.0),
+            flex_tune: params.flex_tune.unwrap_or(0.25).clamp(0.0, 1.0),
+            formant_shift_semitones: params
+                .formant_shift_semitones
+                .unwrap_or(0.0)
+                .clamp(-12.0, 12.0),
+        };
         let gain_linear =
             10.0_f32.powf(params.output_gain_db.unwrap_or(0.0).clamp(-60.0, 12.0) / 20.0);
 
@@ -659,7 +854,7 @@ impl SoralusMcpServer {
                     ch,
                     ch + 1 == channels,
                     0.0,
-                    pitch_center,
+                    settings,
                     gain_linear,
                 );
                 writer.write_sample(sample).map_err(|err| {
@@ -688,9 +883,10 @@ impl ServerHandler for SoralusMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("soralus-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Soralus AI-enabled MCP server for note-based audio editing: load audio or demo melodies, \
-                 inspect detected note blobs, auto-tune to musical scales, transpose, quantize timing to \
-                 the TempoMap, export/import ARA-compatible edits, and render processed WAV files.",
+                "Soralus AI-enabled MCP server for vocal-focused note-based audio editing: load lead vocals, \
+                 rap/rhythmic vocals, or vocal harmony stacks, inspect detected vocal blobs and sibilance, \
+                 auto-tune to musical scales, transpose, shift vocal formants, mute individual harmony voices \
+                 in DNA mode, quantize timing to the TempoMap, export/import ARA-compatible edits, and render processed WAV files.",
             )
     }
 }
@@ -707,7 +903,10 @@ mod tests {
         for expected in [
             "get_session_info",
             "load_audio_file",
+            "set_algorithm",
+            "set_input_type",
             "load_demo_melody",
+            "load_demo_vocal_harmony",
             "list_note_blobs",
             "edit_note_blob",
             "auto_tune_to_scale",
@@ -784,6 +983,10 @@ mod tests {
             .render_wav(Parameters(RenderWavParams {
                 output_path: out_wav.to_string_lossy().into_owned(),
                 pitch_center: Some(0.5),
+                retune_speed_ms: Some(25.0),
+                humanize: Some(0.4),
+                flex_tune: Some(0.3),
+                formant_shift_semitones: Some(2.0),
                 output_gain_db: Some(0.0),
             }))
             .expect("render wav")
@@ -809,6 +1012,10 @@ mod tests {
                 .render_wav(Parameters(RenderWavParams {
                     output_path: "/tmp/soralus_unused.wav".to_string(),
                     pitch_center: None,
+                    retune_speed_ms: None,
+                    humanize: None,
+                    flex_tune: None,
+                    formant_shift_semitones: None,
                     output_gain_db: None,
                 }))
                 .is_err()
@@ -867,8 +1074,10 @@ mod tests {
                 blob_id: 2,
                 pitch_offset_semitones: Some(5.0),
                 fine_cents: Some(-10.0),
+                formant_shift_semitones: Some(-3.0),
                 time_offset_ms: Some(25.0),
                 gain_db: Some(-3.0),
+                muted: Some(false),
             }))
             .expect("edit blob 2")
             .0;
@@ -882,8 +1091,10 @@ mod tests {
                     blob_id: 1,
                     pitch_offset_semitones: Some(1.0),
                     fine_cents: None,
+                    formant_shift_semitones: None,
                     time_offset_ms: None,
                     gain_db: None,
+                    muted: None,
                 }))
                 .is_err()
         );
@@ -894,8 +1105,10 @@ mod tests {
                     blob_id: 9999,
                     pitch_offset_semitones: Some(1.0),
                     fine_cents: None,
+                    formant_shift_semitones: None,
                     time_offset_ms: None,
                     gain_db: None,
+                    muted: None,
                 }))
                 .is_err()
         );
@@ -921,6 +1134,8 @@ mod tests {
         let info = server
             .load_audio_file(Parameters(LoadAudioFileParams {
                 path: wav_path.to_string_lossy().into_owned(),
+                algorithm: Some(McpAlgorithmMode::Melodic),
+                input_type: Some(McpVocalInputType::AltoTenor),
             }))
             .expect("load wav via MCP")
             .0;
@@ -928,5 +1143,64 @@ mod tests {
 
         assert_eq!(info.source_count, 1);
         assert_eq!(info.total_note_blobs, 1);
+        assert_eq!(info.algorithm, McpAlgorithmMode::Melodic);
+        assert_eq!(info.input_type, McpVocalInputType::AltoTenor);
+
+        let soprano = server
+            .set_input_type(Parameters(SetInputTypeParams {
+                input_type: McpVocalInputType::Soprano,
+            }))
+            .0;
+        assert_eq!(soprano.input_type, McpVocalInputType::Soprano);
+        assert_eq!(soprano.frequency_range_hz, [165.0, 1250.0]);
+    }
+
+    #[test]
+    fn mcp_dna_vocal_harmony_mute_formant_and_algorithm_switch() {
+        let server = SoralusMcpServer::standalone();
+        let info = server.load_demo_vocal_harmony().0;
+        assert_eq!(info.algorithm, McpAlgorithmMode::PolyphonicDna);
+        assert!(info.total_note_blobs >= 3);
+
+        let listed = server
+            .list_note_blobs(Parameters(ListNoteBlobsParams {
+                modification_id: None,
+            }))
+            .0;
+        let first = &listed.blobs[0];
+        assert_eq!(first.kind, McpBlobKind::Polyphonic);
+
+        server
+            .edit_note_blob(Parameters(EditNoteBlobParams {
+                modification_id: first.modification_id,
+                blob_id: first.blob_id,
+                pitch_offset_semitones: Some(2.0),
+                fine_cents: None,
+                formant_shift_semitones: Some(-2.5),
+                time_offset_ms: None,
+                gain_db: None,
+                muted: Some(true),
+            }))
+            .expect("edit DNA vocal harmony note");
+
+        let updated = server
+            .list_note_blobs(Parameters(ListNoteBlobsParams {
+                modification_id: Some(first.modification_id),
+            }))
+            .0;
+        let edited = updated
+            .blobs
+            .iter()
+            .find(|b| b.blob_id == first.blob_id)
+            .expect("edited blob");
+        assert!(edited.muted);
+        assert!((edited.formant_shift_semitones - (-2.5)).abs() < 1e-5);
+
+        let switched = server
+            .set_algorithm(Parameters(SetAlgorithmParams {
+                algorithm: McpAlgorithmMode::Percussive,
+            }))
+            .0;
+        assert_eq!(switched.algorithm, McpAlgorithmMode::Percussive);
     }
 }

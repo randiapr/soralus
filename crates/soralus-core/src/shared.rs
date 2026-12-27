@@ -1,9 +1,9 @@
-use crate::analysis::{AnalysisConfig, analyze_audio_source};
+use crate::analysis::{AnalysisConfig, analyze_audio_source_full, apply_analysis_result};
 use crate::io::{AudioLoadError, load_audio_file};
 use crate::model::{
-    AnalysisStatus, AraStatusSnapshot, AudioModificationData, AudioModificationId, AudioSourceData,
-    AudioSourceId, NoteBlobEdit, NoteBlobId, PlaybackRegionData, RenderPlan, SoralusDocument,
-    TempoPoint, TimeSignaturePoint,
+    AlgorithmMode, AnalysisStatus, AraStatusSnapshot, AudioModificationData, AudioModificationId,
+    AudioSourceData, AudioSourceId, HarmonicTrack, NoteBlobEdit, NoteBlobId, PlaybackRegionData,
+    RenderPlan, SoralusDocument, TempoPoint, TimeSignaturePoint, VocalInputType,
 };
 use crossbeam_queue::ArrayQueue;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,32 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// Number of stereo audio frames packed into one lock-free RT Transfer Capture chunk.
+pub const TRANSFER_CHUNK_FRAMES: usize = 256;
+
+/// Fixed-size, zero-allocation chunk pushed by the RT audio thread during Insert Transfer Capture
+/// (enabling FL Studio & non-ARA DAW tracks to record incoming audio sample-accurately).
+#[derive(Clone, Copy, Debug)]
+pub struct TransferChunk {
+    pub num_channels: u8,
+    pub frames: u16,
+    pub daw_sample_pos: i64,
+    pub left: [f32; TRANSFER_CHUNK_FRAMES],
+    pub right: [f32; TRANSFER_CHUNK_FRAMES],
+}
+
+impl Default for TransferChunk {
+    fn default() -> Self {
+        Self {
+            num_channels: 2,
+            frames: 0,
+            daw_sample_pos: 0,
+            left: [0.0; TRANSFER_CHUNK_FRAMES],
+            right: [0.0; TRANSFER_CHUNK_FRAMES],
+        }
+    }
+}
 
 /// Lock-free commands posted from the UI thread to the real-time audio thread.
 pub enum AudioCommand {
@@ -24,10 +50,14 @@ pub enum AudioCommand {
     },
     AuditionBlob {
         channels: Arc<Vec<Vec<f32>>>,
+        residual: Arc<Vec<Vec<f32>>>,
+        harmonic_track: Option<Arc<HarmonicTrack>>,
+        algorithm: AlgorithmMode,
         source_sample_rate: f64,
         start_sample: usize,
         duration_samples: usize,
         pitch_ratio: f32,
+        formant_ratio: f32,
         gain: f32,
     },
 }
@@ -37,13 +67,17 @@ pub enum AudioCommand {
 pub struct PersistedEdits {
     pub version: u32,
     pub modifications: BTreeMap<AudioModificationId, BTreeMap<NoteBlobId, NoteBlobEdit>>,
+    #[serde(default)]
+    pub source_algorithms: BTreeMap<AudioSourceId, AlgorithmMode>,
+    #[serde(default)]
+    pub source_input_types: BTreeMap<AudioSourceId, VocalInputType>,
 }
 
 /// Per-instance shared state stored as a `#[skip]` field on `SoralusParams`.
 ///
 /// Connects four subsystems without ever locking on the audio thread:
 /// 1. ARA 2 document controller (`soralus-ara`)
-/// 2. Background pitch/onset analysis workers
+/// 2. Background pitch/DNA/onset analysis workers & Insert Transfer Capture
 /// 3. Interactive `egui` editor (`soralus-ui`)
 /// 4. Real-time audio thread (`RenderEngine` in `soralus-plugin`)
 pub struct SoralusSharedState {
@@ -56,6 +90,10 @@ pub struct SoralusSharedState {
     pending_plan: ArrayQueue<Arc<RenderPlan>>,
     /// Lock-free UI -> audio thread command queue.
     audio_commands: ArrayQueue<AudioCommand>,
+    /// Lock-free audio thread -> UI thread Transfer Capture queue (for FL Studio / insert mode).
+    transfer_queue: ArrayQueue<TransferChunk>,
+    /// Whether real-time Insert Transfer Capture is armed.
+    transfer_armed: AtomicBool,
     /// Live playhead position in samples (written by audio thread, read by UI).
     playhead_samples: AtomicI64,
     /// Live sample rate (written by audio thread in `reset`, read by UI).
@@ -68,7 +106,7 @@ pub struct SoralusSharedState {
     revision: RwLock<Arc<AtomicU64>>,
     /// Last revision pushed into `pending_plan` for this instance.
     last_synced_revision: AtomicU64,
-    /// Monotonic local source/mod/region ID allocator for standalone file imports.
+    /// Monotonic local source/mod/region ID allocator for standalone/transfer imports.
     next_local_id: AtomicU64,
 }
 
@@ -89,6 +127,8 @@ impl SoralusSharedState {
             ara_status: RwLock::new(Arc::new(RwLock::new(AraStatusSnapshot::default()))),
             pending_plan: ArrayQueue::new(1),
             audio_commands: ArrayQueue::new(64),
+            transfer_queue: ArrayQueue::new(512),
+            transfer_armed: AtomicBool::new(false),
             playhead_samples: AtomicI64::new(0),
             sample_rate_bits: AtomicU64::new(44_100.0_f64.to_bits()),
             standalone_playing: AtomicBool::new(false),
@@ -211,6 +251,88 @@ impl SoralusSharedState {
         self.audio_commands.pop()
     }
 
+    /// Arm or disarm real-time Insert Transfer Capture (for FL Studio / non-ARA insert slots).
+    pub fn set_transfer_armed(&self, armed: bool) {
+        if armed {
+            while self.transfer_queue.pop().is_some() {}
+        }
+        self.transfer_armed.store(armed, Ordering::Release);
+    }
+
+    /// True while real-time Insert Transfer Capture is armed.
+    #[must_use]
+    pub fn is_transfer_armed(&self) -> bool {
+        self.transfer_armed.load(Ordering::Acquire)
+    }
+
+    /// Push one captured audio chunk from the RT audio thread (wait-free, zero allocations).
+    pub fn push_transfer_chunk(&self, chunk: TransferChunk) {
+        let _ = self.transfer_queue.push(chunk);
+    }
+
+    /// Pop one captured audio chunk on the UI thread.
+    #[must_use]
+    pub fn pop_transfer_chunk(&self) -> Option<TransferChunk> {
+        self.transfer_queue.pop()
+    }
+
+    /// Finalize an Insert Transfer Capture buffer, analyze it with the current algorithm mode,
+    /// and place it on the timeline aligned to `start_sample`.
+    pub fn finalize_transfer(
+        &self,
+        channels: Vec<Vec<f32>>,
+        start_sample: i64,
+        sample_rate: f64,
+    ) -> Option<AudioSourceId> {
+        if channels.first().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let algorithm = self.current_algorithm_mode();
+        let input_type = self.current_input_type();
+        let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
+        let name = format!("Transfer ({})", algorithm.short_label());
+        let mut source = AudioSourceData::new(id, name.clone(), sample_rate, channels);
+        source.input_type = input_type;
+        let duration = source.duration_seconds();
+        source.analysis_status = AnalysisStatus::Analyzing(0.0);
+        let res = analyze_audio_source_full(
+            &source,
+            AnalysisConfig::for_vocal(algorithm, input_type),
+            |_| {},
+        );
+        apply_analysis_result(&mut source, algorithm, res);
+
+        let start_sec = (start_sample.max(0) as f64) / sample_rate.max(1.0);
+        self.write_document(|doc| {
+            doc.name.clone_from(&name);
+            doc.sources.clear();
+            doc.modifications.clear();
+            doc.regions.clear();
+            doc.sources.insert(id, source);
+            doc.modifications.insert(
+                id,
+                AudioModificationData {
+                    id,
+                    source_id: id,
+                    name,
+                    edits: BTreeMap::new(),
+                },
+            );
+            doc.regions.insert(
+                id,
+                PlaybackRegionData {
+                    id,
+                    modification_id: id,
+                    start_in_playback_seconds: start_sec,
+                    duration_in_playback_seconds: duration,
+                    start_in_modification_seconds: 0.0,
+                },
+            );
+        });
+        self.set_transfer_armed(false);
+        Some(id)
+    }
+
     /// Update live transport telemetry from the audio thread (wait-free).
     pub fn set_transport_telemetry(
         &self,
@@ -271,21 +393,113 @@ impl SoralusSharedState {
             .clone()
     }
 
-    /// Load a local audio file in Standalone mode, populate a source + modification + region,
-    /// and analyze it into note blobs.
+    /// Active algorithm mode of the first loaded source (defaults to `AlgorithmMode::Melodic`).
+    #[must_use]
+    pub fn current_algorithm_mode(&self) -> AlgorithmMode {
+        self.read_document(|doc| {
+            doc.sources
+                .values()
+                .next()
+                .map_or(AlgorithmMode::Melodic, |s| s.algorithm)
+        })
+    }
+
+    /// Active vocal input type of the first loaded source (defaults to `VocalInputType::Voice`).
+    #[must_use]
+    pub fn current_input_type(&self) -> VocalInputType {
+        self.read_document(|doc| {
+            doc.sources
+                .values()
+                .next()
+                .map_or(VocalInputType::Voice, |s| s.input_type)
+        })
+    }
+
+    /// Switch all loaded audio sources to `algorithm`, re-analyze them off-lock, and publish
+    /// an updated [`RenderPlan`].
+    pub fn set_algorithm_mode(&self, algorithm: AlgorithmMode) {
+        let input_type = self.current_input_type();
+        self.reanalyze_all_sources(algorithm, input_type);
+    }
+
+    /// Switch the vocal detector `input_type` (`Voice`, `AltoTenor`, `Soprano`, `LowMale`) and
+    /// re-analyze all loaded sources with the updated frequency bounds.
+    pub fn set_input_type(&self, input_type: VocalInputType) {
+        let algorithm = self.current_algorithm_mode();
+        self.reanalyze_all_sources(algorithm, input_type);
+    }
+
+    fn reanalyze_all_sources(&self, algorithm: AlgorithmMode, input_type: VocalInputType) {
+        let snapshots: Vec<(AudioSourceId, AudioSourceData)> = self.read_document(|doc| {
+            doc.sources
+                .iter()
+                .map(|(&id, src)| (id, src.clone()))
+                .collect()
+        });
+
+        let mut analyzed = Vec::with_capacity(snapshots.len());
+        let cfg = AnalysisConfig::for_vocal(algorithm, input_type);
+        for (id, src) in snapshots {
+            let res = analyze_audio_source_full(&src, cfg, |_| {});
+            analyzed.push((id, res));
+        }
+
+        self.write_document(|doc| {
+            for (id, res) in analyzed {
+                if let Some(src) = doc.sources.get_mut(&id) {
+                    src.input_type = input_type;
+                    apply_analysis_result(src, algorithm, res);
+                }
+            }
+            for m in doc.modifications.values_mut() {
+                m.edits.clear();
+            }
+        });
+    }
+
+    /// Load a local audio file in Standalone mode using `AlgorithmMode::Melodic` (default).
     ///
     /// # Errors
     /// Returns [`AudioLoadError`] if the audio file cannot be read or decoded.
     pub fn load_standalone_file(&self, path: &Path) -> Result<AudioSourceId, AudioLoadError> {
+        self.load_standalone_file_with_algorithm(path, AlgorithmMode::Melodic)
+    }
+
+    /// Load a local audio file in Standalone mode and analyze it with the specified [`AlgorithmMode`].
+    ///
+    /// # Errors
+    /// Returns [`AudioLoadError`] if the audio file cannot be read or decoded.
+    pub fn load_standalone_file_with_algorithm(
+        &self,
+        path: &Path,
+        algorithm: AlgorithmMode,
+    ) -> Result<AudioSourceId, AudioLoadError> {
+        self.load_standalone_file_with_vocal(path, algorithm, self.current_input_type())
+    }
+
+    /// Load a local audio file and analyze it with the specified [`AlgorithmMode`] and [`VocalInputType`].
+    ///
+    /// # Errors
+    /// Returns [`AudioLoadError`] if the audio file cannot be read or decoded.
+    pub fn load_standalone_file_with_vocal(
+        &self,
+        path: &Path,
+        algorithm: AlgorithmMode,
+        input_type: VocalInputType,
+    ) -> Result<AudioSourceId, AudioLoadError> {
         let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
         let mut source = load_audio_file(path, id)?;
+        source.input_type = input_type;
         let duration = source.duration_seconds();
         let name = source.name.clone();
         source.analysis_status = AnalysisStatus::Analyzing(0.0);
 
-        let blobs = analyze_audio_source(&source, AnalysisConfig::default(), |_| {});
-        source.detected_blobs = blobs;
-        source.analysis_status = AnalysisStatus::Ready;
+        let result = analyze_audio_source_full(
+            &source,
+            AnalysisConfig::for_vocal(algorithm, input_type),
+            |_| {},
+        );
+        apply_analysis_result(&mut source, algorithm, result);
 
         self.write_document(|doc| {
             doc.name.clone_from(&name);
@@ -318,37 +532,62 @@ impl SoralusSharedState {
         Ok(id)
     }
 
-    /// Install a synthetic demo melody (C4-E4-G4-A4) so standalone / tests can be explored immediately.
+    /// Install a synthetic sung lead vocal phrase (C4-E4-G4-A4-C5 with vowel formants, vibrato,
+    /// and natural consonant breath) so standalone / tests can be explored immediately.
     pub fn load_demo_melody(&self) {
         let sr = 48_000.0;
         let notes_hz = [261.63_f32, 329.63, 392.00, 440.00, 523.25];
         let mut samples = Vec::new();
+        let mut seed = 0xA11C_E551_u32;
         for &hz in &notes_hz {
             let len = (sr * 0.42) as usize;
             for i in 0..len {
                 let t = i as f32 / sr as f32;
                 let env = (i as f32 / 600.0).min(1.0) * ((len - i) as f32 / 800.0).min(1.0);
-                // Slight natural vibrato + 2nd harmonic so pitch contour is visible in blobs!
+                // Natural vocal vibrato + sung "Ah" vowel formant shaping (F1 ~730 Hz, F2 ~1150 Hz, F3 ~2450 Hz).
                 let vib = 1.0 + 0.004 * (std::f32::consts::TAU * 5.2 * t).sin();
-                let s = 0.45 * (std::f32::consts::TAU * hz * vib * t).sin()
-                    + 0.15 * (std::f32::consts::TAU * 2.0 * hz * vib * t).sin();
-                samples.push(s * env);
+                let mut voice = 0.0_f32;
+                for h in 1..=8usize {
+                    let fh = hz * h as f32;
+                    let f1 = (-0.5 * ((fh - 730.0) / 180.0).powi(2)).exp();
+                    let f2 = 0.7 * (-0.5 * ((fh - 1150.0) / 240.0).powi(2)).exp();
+                    let f3 = 0.35 * (-0.5 * ((fh - 2450.0) / 360.0).powi(2)).exp();
+                    let amp = (0.14 + 0.36 * (f1 + f2 + f3)) / (h as f32).powf(0.55);
+                    voice += amp * (std::f32::consts::TAU * fh * vib * t).sin();
+                }
+                samples.push(voice * env * 0.65);
             }
-            samples.extend(std::iter::repeat_n(0.0_f32, (sr * 0.08) as usize));
+            // Brief natural breath/sibilance release between phrases.
+            let gap_len = (sr * 0.08) as usize;
+            for j in 0..gap_len {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = ((seed >> 9) as f32 / (1u32 << 23) as f32) * 2.0 - 1.0;
+                let gt = j as f32 / sr as f32;
+                let breath = if j < gap_len / 2 {
+                    0.015 * n * (std::f32::consts::TAU * 6800.0 * gt).sin() * (-gt * 45.0).exp()
+                } else {
+                    0.0
+                };
+                samples.push(breath);
+            }
         }
         let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
         let mut source = AudioSourceData::new(
             id,
-            "Demo Melody (C4-C5)".to_string(),
+            "Demo Lead Vocal (C4-C5)".to_string(),
             sr,
             vec![samples.clone(), samples],
         );
         let duration = source.duration_seconds();
-        source.detected_blobs = analyze_audio_source(&source, AnalysisConfig::default(), |_| {});
-        source.analysis_status = AnalysisStatus::Ready;
+        let res = analyze_audio_source_full(
+            &source,
+            AnalysisConfig::for_algorithm(AlgorithmMode::Melodic),
+            |_| {},
+        );
+        apply_analysis_result(&mut source, AlgorithmMode::Melodic, res);
 
         self.write_document(|doc| {
-            doc.name = "Demo Melody".to_string();
+            doc.name = "Demo Lead Vocal".to_string();
             doc.sources.clear();
             doc.modifications.clear();
             doc.regions.clear();
@@ -358,7 +597,99 @@ impl SoralusSharedState {
                 AudioModificationData {
                     id,
                     source_id: id,
-                    name: "Demo Melody".to_string(),
+                    name: "Demo Lead Vocal".to_string(),
+                    edits: BTreeMap::new(),
+                },
+            );
+            doc.regions.insert(
+                id,
+                PlaybackRegionData {
+                    id,
+                    modification_id: id,
+                    start_in_playback_seconds: 0.0,
+                    duration_in_playback_seconds: duration,
+                    start_in_modification_seconds: 0.0,
+                },
+            );
+        });
+        self.send_audio_command(AudioCommand::StandaloneSeek(0));
+    }
+
+    /// Install a synthetic 3-part vocal harmony trio (Baritone C3, Tenor G3, Alto E4 with
+    /// vowel formant shaping & breath onset) analyzed in `PolyphonicDna` mode so users and
+    /// AI agents can immediately test isolating, muting, and retuning individual singers.
+    pub fn load_demo_vocal_harmony(&self) {
+        let sr = 48_000.0;
+        let len = (sr * 1.4) as usize;
+        let voices_hz = [130.81_f32, 196.00, 329.63]; // Baritone C3, Tenor G3, Alto E4
+        let mut left = vec![0.0_f32; len];
+        let mut right = vec![0.0_f32; len];
+        let mut seed = 0x5EED_CAFE_u32;
+
+        for i in 0..len {
+            let t = i as f32 / sr as f32;
+            let attack = (i as f32 / 1400.0).min(1.0);
+            let sustain = 0.85 + 0.15 * (-t * 0.6).exp();
+            let tail = ((len - i) as f32 / 1600.0).min(1.0);
+            let env = attack * sustain * tail;
+
+            // Gentle vocal breath aspiration at onset (captured cleanly in the unpitched residual).
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 9) as f32 / (1u32 << 23) as f32) * 2.0 - 1.0;
+            let breath =
+                noise * 0.025 * (std::f32::consts::TAU * 5400.0 * t).sin() * (-t * 28.0).exp();
+
+            let mut l_sum = breath;
+            let mut r_sum = breath;
+            for (v_idx, &f0) in voices_hz.iter().enumerate() {
+                let mut voice_s = 0.0_f32;
+                for h in 1..=6usize {
+                    let fh = f0 * h as f32;
+                    let formant = 0.45 + 0.55 * (-0.5 * ((fh - 780.0) / 340.0).powi(2)).exp();
+                    let amp = (0.20 * formant) / (h as f32).powf(0.85);
+                    voice_s += amp * (std::f32::consts::TAU * fh * t).sin();
+                }
+                let pan = match v_idx {
+                    0 => -0.25_f32,
+                    1 => 0.0,
+                    _ => 0.25,
+                };
+                let lg = (1.0 - pan).clamp(0.5, 1.25);
+                let rg = (1.0 + pan).clamp(0.5, 1.25);
+                l_sum += voice_s * env * lg;
+                r_sum += voice_s * env * rg;
+            }
+            left[i] = l_sum;
+            right[i] = r_sum;
+        }
+
+        let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
+        let mut source = AudioSourceData::new(
+            id,
+            "Demo Vocal Harmony (C3-G3-E4)".to_string(),
+            sr,
+            vec![left, right],
+        );
+        let duration = source.duration_seconds();
+        let res = analyze_audio_source_full(
+            &source,
+            AnalysisConfig::for_algorithm(AlgorithmMode::PolyphonicDna),
+            |_| {},
+        );
+        apply_analysis_result(&mut source, AlgorithmMode::PolyphonicDna, res);
+
+        self.write_document(|doc| {
+            doc.name = "Demo Vocal Harmony".to_string();
+            doc.sources.clear();
+            doc.modifications.clear();
+            doc.regions.clear();
+            doc.sources.insert(id, source);
+            doc.modifications.insert(
+                id,
+                AudioModificationData {
+                    id,
+                    source_id: id,
+                    name: "Demo Vocal Harmony".to_string(),
                     edits: BTreeMap::new(),
                 },
             );
@@ -411,12 +742,13 @@ impl SoralusSharedState {
         });
     }
 
-    /// Trigger a short audio audition of a specific blob.
+    /// Trigger a short audio audition of a specific blob reflecting pitch center and global formant shift.
     pub fn audition_blob(
         &self,
         mod_id: AudioModificationId,
         blob_id: NoteBlobId,
         pitch_center: f32,
+        global_formant_shift: f32,
     ) {
         let cmd = self.read_document(|doc| {
             let m = doc.modifications.get(&mod_id)?;
@@ -425,11 +757,19 @@ impl SoralusSharedState {
             let blob = blobs.into_iter().find(|b| b.id == blob_id)?;
             Some(AudioCommand::AuditionBlob {
                 channels: Arc::clone(&src.channels),
+                residual: Arc::clone(&src.residual),
+                harmonic_track: blob.harmonic_track.clone(),
+                algorithm: src.algorithm,
                 source_sample_rate: src.sample_rate,
                 start_sample: blob.start_sample,
                 duration_samples: blob.duration_samples,
                 pitch_ratio: blob.pitch_ratio(pitch_center),
-                gain: 10.0_f32.powf(blob.gain_db / 20.0),
+                formant_ratio: blob.formant_ratio(global_formant_shift),
+                gain: if blob.muted {
+                    0.0
+                } else {
+                    10.0_f32.powf(blob.gain_db / 20.0)
+                },
             })
         });
         if let Some(cmd) = cmd {
@@ -437,21 +777,31 @@ impl SoralusSharedState {
         }
     }
 
-    /// Serialize user note-blob edits to JSON bytes (for DAW state & ARA archives).
+    /// Serialize user note-blob edits and source algorithms to JSON bytes (for DAW state & ARA archives).
     #[must_use]
     pub fn serialize_edits(&self) -> Vec<u8> {
         let payload = self.read_document(|doc| PersistedEdits {
-            version: 1,
+            version: 2,
             modifications: doc
                 .modifications
                 .iter()
                 .map(|(&id, m)| (id, m.edits.clone()))
                 .collect(),
+            source_algorithms: doc
+                .sources
+                .iter()
+                .map(|(&id, s)| (id, s.algorithm))
+                .collect(),
+            source_input_types: doc
+                .sources
+                .iter()
+                .map(|(&id, s)| (id, s.input_type))
+                .collect(),
         });
         serde_json::to_vec(&payload).unwrap_or_default()
     }
 
-    /// Restore user note-blob edits from JSON bytes.
+    /// Restore user note-blob edits from JSON bytes (compatible with v1 and v2 archives).
     pub fn deserialize_edits(&self, bytes: &[u8]) -> bool {
         let Ok(payload) = serde_json::from_slice::<PersistedEdits>(bytes) else {
             return false;
@@ -495,7 +845,6 @@ mod tests {
             analysis_progress: 1.0,
         });
 
-        // Both attached plugin instances observe the controller's document & ARA status.
         assert_eq!(track_a.ara_status().document_name, "Multi-Track DAW");
         assert!(track_b.ara_status().connected);
         let blobs_b = track_b.read_document(|d| {
@@ -506,7 +855,6 @@ mod tests {
         });
         assert_eq!(blobs_b, 5);
 
-        // Stale-plan sync pushes the rebuilt RenderPlan into track_b's audio handoff queue.
         track_b.sync_render_plan_if_stale();
         let plan = track_b.take_pending_plan().expect("pending render plan");
         assert_eq!(plan.regions.len(), 1);
@@ -529,8 +877,10 @@ mod tests {
                 blob_id: 1,
                 pitch_offset_semitones: -2.0,
                 fine_cents: 15.0,
+                formant_shift_semitones: 3.5,
                 time_offset_samples: -240,
                 gain_db: 1.5,
+                muted: true,
             },
         );
 
@@ -543,15 +893,52 @@ mod tests {
         state.read_document(|d| {
             let e = d.modifications[&mod_id].edits.get(&1).unwrap();
             assert!((e.pitch_offset_semitones - (-2.0)).abs() < 1e-6);
+            assert!((e.formant_shift_semitones - 3.5).abs() < 1e-6);
+            assert!(e.muted);
             assert_eq!(e.time_offset_samples, -240);
         });
 
-        // Drain the initial StandaloneSeek(0) enqueued by load_demo_melody().
         while state.pop_audio_command().is_some() {}
-        state.audition_blob(mod_id, 1, 0.0);
+        state.audition_blob(mod_id, 1, 0.0, 0.0);
         assert!(matches!(
             state.pop_audio_command(),
             Some(AudioCommand::AuditionBlob { .. })
         ));
+    }
+
+    #[test]
+    fn shared_state_transfer_capture_and_demo_vocal_harmony_work() {
+        let state = SoralusSharedState::new();
+        state.load_demo_vocal_harmony();
+        assert_eq!(state.current_algorithm_mode(), AlgorithmMode::PolyphonicDna);
+        let harmony_count = state.read_document(|d| {
+            d.sources
+                .values()
+                .map(|s| s.detected_blobs.len())
+                .sum::<usize>()
+        });
+        assert!(
+            harmony_count >= 3,
+            "expected >= 3 polyphonic vocal harmony blobs, got {harmony_count}"
+        );
+
+        // Test lock-free Transfer Capture queue & timeline alignment.
+        state.set_algorithm_mode(AlgorithmMode::Melodic);
+        state.set_transfer_armed(true);
+        assert!(state.is_transfer_armed());
+        let sr = 48_000.0;
+        let len = 12_000usize;
+        let tone: Vec<f32> = (0..len)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let src_id = state
+            .finalize_transfer(vec![tone.clone(), tone], 48_000, sr)
+            .expect("finalize transfer");
+        assert!(!state.is_transfer_armed());
+        state.read_document(|doc| {
+            let reg = doc.regions.get(&src_id).expect("transfer region");
+            assert!((reg.start_in_playback_seconds - 1.0).abs() < 1e-6);
+            assert_eq!(doc.sources[&src_id].detected_blobs.len(), 1);
+        });
     }
 }
