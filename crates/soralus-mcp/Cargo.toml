@@ -1,0 +1,25 @@
+[package]
+name = "soralus-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "AI-enabled Model Context Protocol (MCP) server for Soralus note-based audio editing"
+
+[[bin]]
+name = "soralus-mcp"
+path = "src/main.rs"
+
+[dependencies]
+hound = { workspace = true }
+log = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+soralus-core = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
