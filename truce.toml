@@ -1,0 +1,18 @@
+# soralus plugin configuration for cargo-truce
+
+[vendor]
+name = "Soralus Audio"
+id = "com.soralus"
+url = "https://github.com/randiapr/soralus"
+au_manufacturer = "Srlu"
+
+[[plugin]]
+name = "Soralus"
+bundle_id = "soralus"
+crate = "soralus-plugin"
+category = "effect"
+fourcc = "Srlu"
+au3_subtype = "Srl3"
+au_tag = "Effects"
+aax_category = "PitchShift"
+vst3_subcategory = "Fx|Pitch Shift"

@@ -1,0 +1,71 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/soralus-core",
+    "crates/soralus-ara",
+    "crates/soralus-ui",
+    "crates/soralus-plugin",
+    "crates/soralus-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95.0"
+repository = "https://github.com/randiapr/soralus"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+
+[workspace.dependencies]
+# Internal crates
+soralus-core = { path = "crates/soralus-core" }
+soralus-ara = { path = "crates/soralus-ara" }
+soralus-ui = { path = "crates/soralus-ui" }
+
+# Published truce 7.0.2 crates from crates.io
+truce = { version = "7.0.2", default-features = false }
+truce-core = "7.0.2"
+truce-params = "7.0.2"
+truce-clap = "7.0.2"
+truce-vst3 = "7.0.2"
+truce-au = "7.0.2"
+truce-aax = "7.0.2"
+truce-standalone = { version = "7.0.2", features = ["gui"] }
+truce-egui = "7.0.2"
+truce-font = "7.0.2"
+truce-loader = "7.0.2"
+truce-test = "7.0.2"
+
+# ARA 2.3 pure-Rust authoring runtime
+ara2-bridge = "0.3.0"
+
+# MCP server SDK (AI agent integration)
+rmcp = { version = "3.17.0", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1.2.3"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "io-std"] }
+
+# UI & desktop
+egui = "0.37.0"
+rfd = "0.18.0"
+
+# Audio & utilities
+symphonia = { version = "0.6.1", default-features = false, features = ["pcm", "wav", "flac", "mp3", "ogg", "vorbis", "aiff", "opt-simd"] }
+hound = "3.5.1"
+crossbeam-queue = "0.3.14"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+log = "0.4.35"
+cc = "1.16.0"
