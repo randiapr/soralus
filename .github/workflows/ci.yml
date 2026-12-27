@@ -42,6 +42,18 @@ jobs:
       - name: Run Clippy (pedantic, deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  version-sync:
+    name: Version Sync (Cargo.toml & CHANGELOG.md)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify Cargo.toml matches CHANGELOG.md
+        run: python3 .github/scripts/extract_changelog.py --check-cargo
+
   test-and-build:
     name: Test & Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -91,11 +103,12 @@ jobs:
     name: All Checks Passed
     runs-on: ubuntu-latest
     if: always()
-    needs: [fmt-and-clippy, test-and-build]
+    needs: [fmt-and-clippy, version-sync, test-and-build]
     steps:
       - name: Verify all mandatory CI jobs succeeded
         run: |
           if [ "${{ needs.fmt-and-clippy.result }}" != "success" ] || \
+             [ "${{ needs.version-sync.result }}" != "success" ] || \
              [ "${{ needs.test-and-build.result }}" != "success" ]; then
             echo "One or more mandatory CI checks failed."
             exit 1

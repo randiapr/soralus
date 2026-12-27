@@ -53,5 +53,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`soralus-mcp`**
   - Model Context Protocol (MCP) stdio server (`rmcp`) exposing audio loading/analysis, note-blob listing and editing, scale auto-tune, transposition, tempo-grid timing quantization, JSON edit import/export, and offline 32-bit float WAV rendering.
 
-[0.2.0]: https://github.com/randiapr/soralus/compare/v0.1.0...v0.2.0
+[0.2.0]: https://github.com/randiapr/soralus/releases/tag/v0.2.0
 [0.1.0]: https://github.com/randiapr/soralus/releases/tag/v0.1.0

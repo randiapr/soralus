@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: read
 
 concurrency:
   group: draft-release-${{ github.ref }}
@@ -15,10 +14,56 @@ concurrency:
 
 jobs:
   update-release-draft:
-    name: Update Draft Release
+    name: Sync Draft Release with CHANGELOG.md
     runs-on: ubuntu-latest
     steps:
-      - name: Draft next GitHub release from merged PRs
-        uses: release-drafter/release-drafter@v6
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Extract version and release notes from CHANGELOG.md
+        id: changelog
+        run: |
+          python3 .github/scripts/extract_changelog.py \
+            --check-cargo \
+            --include-downloads \
+            --output release_notes.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub draft release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.changelog.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.changelog.outputs.title }}
+        run: |
+          set -euo pipefail
+
+          # Skip drafting if a published (non-draft) release for this tag already exists.
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.draft' 2>/dev/null | grep -qx 'false'; then
+            echo "Published release ${RELEASE_TAG} already exists; skipping draft update."
+            exit 0
+          fi
+
+          # Prefer an existing draft matching this tag; otherwise update the latest draft.
+          DRAFT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" \
+            --jq '([.[] | select(.draft == true and .tag_name == env.RELEASE_TAG)][0].id // [.[] | select(.draft == true)][0].id) // empty')"
+
+          if [ -n "$DRAFT_ID" ]; then
+            echo "Updating draft release id=${DRAFT_ID} -> ${RELEASE_TITLE} (${RELEASE_TAG})"
+            python3 - <<'PY' | gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" --input - > /dev/null
+          import json, os, pathlib
+          print(json.dumps({
+              "tag_name": os.environ["RELEASE_TAG"],
+              "target_commitish": "main",
+              "name": os.environ["RELEASE_TITLE"],
+              "body": pathlib.Path("release_notes.md").read_text(encoding="utf-8"),
+              "draft": True,
+          }))
+          PY
+          else
+            echo "Creating draft release ${RELEASE_TITLE} (${RELEASE_TAG})"
+            gh release create "${RELEASE_TAG}" \
+              --draft \
+              --target "main" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release_notes.md
+          fi
