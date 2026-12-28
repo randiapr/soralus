@@ -67,12 +67,12 @@ jobs:
       - name: Bundle DAW plugins via cargo-truce
         run: cargo truce build ${{ matrix.truce_flags }}
 
-      - name: Build release Standalone and MCP binaries
+      - name: Build release app and MCP binaries
         run: |
-          cargo build --release -p soralus-plugin --features standalone --bin soralus-standalone
+          cargo build --release -p soralus-plugin --features standalone --bin soralus
           cargo build --release -p soralus-mcp --bin soralus-mcp
 
-      - name: Package macOS release archives
+      - name: Package macOS release artifacts
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -81,66 +81,102 @@ jobs:
           OUT="dist"
           mkdir -p "$OUT"
 
-          # 1. DAW Plugins bundle (VST3 + AU v2 + CLAP)
-          PLUG_STAGE="stage/plugins"
-          mkdir -p "$PLUG_STAGE"
-          for bundle in target/bundles/*.vst3 target/bundles/*.component target/bundles/*.clap; do
-            if [ -e "$bundle" ]; then
-              cp -R "$bundle" "$PLUG_STAGE/"
-            fi
-          done
-          (cd "$PLUG_STAGE" && zip -r "../../$OUT/soralus-${TAG}-${{ matrix.artifact_os }}-plugins.zip" .)
+          # 1. All-in-one macOS .dmg installer (Soralus.app + VST3 + AU v2 + CLAP)
+          bash .github/packaging/build-macos-dmg.sh \
+            "$TAG" \
+            "${{ matrix.artifact_os }}" \
+            "$OUT" \
+            stage
 
-          # 2. macOS Standalone Soralus.app bundle with app icon
-          APP="stage/Soralus.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/release/soralus-standalone "$APP/Contents/MacOS/Soralus"
-          chmod +x "$APP/Contents/MacOS/Soralus"
-          cp assets/soralus.icns "$APP/Contents/Resources/soralus.icns"
-          VERSION="${TAG#v}"
-          cat > "$APP/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>Soralus</string>
-            <key>CFBundleDisplayName</key><string>Soralus</string>
-            <key>CFBundleIdentifier</key><string>com.soralus.standalone</string>
-            <key>CFBundleVersion</key><string>${VERSION}</string>
-            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>CFBundleExecutable</key><string>Soralus</string>
-            <key>CFBundleIconFile</key><string>soralus.icns</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>NSMicrophoneUsageDescription</key><string>Soralus requires audio input access for vocal playback and capture.</string>
-          </dict>
-          </plist>
-          PLIST
-          codesign --force --deep --sign - "$APP"
-          (cd stage && zip -r "../$OUT/soralus-${TAG}-${{ matrix.artifact_os }}-standalone.zip" Soralus.app)
-
-          # 3. MCP server binary
+          # 2. MCP server binary
           tar -czf "$OUT/soralus-${TAG}-${{ matrix.artifact_os }}-mcp.tar.gz" -C target/release soralus-mcp
 
-      - name: Package Windows release archives
+      - name: Package Windows release artifacts
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "${{ steps.meta.outputs.tag }}"
           $os = "${{ matrix.artifact_os }}"
-          New-Item -ItemType Directory -Force -Path dist, stage\plugins | Out-Null
+          $version = $tag -replace '^v', ''
+          $numericVersion = ($version -split '-')[0]
+          $repoRoot = (Get-Location).Path
+          $outDir = Join-Path $repoRoot 'dist'
+          $stageDir = Join-Path $repoRoot 'stage'
 
-          $bundles = Get-ChildItem -Path target\bundles | Where-Object { $_.Extension -in '.vst3', '.clap' }
-          if (-not $bundles) {
-            throw "No VST3 or CLAP bundles found in target\bundles"
+          if (Test-Path $stageDir) {
+            Remove-Item -Recurse -Force $stageDir
           }
-          foreach ($bundle in $bundles) {
-            Copy-Item -Recurse -Force $bundle.FullName stage\plugins\
+          New-Item -ItemType Directory -Force -Path `
+            $outDir, `
+            (Join-Path $stageDir 'app'), `
+            (Join-Path $stageDir 'vst3'), `
+            (Join-Path $stageDir 'clap') | Out-Null
+
+          # 1. Stage desktop app binary + VST3 & CLAP plugins
+          Copy-Item -Force 'target\release\soralus.exe' (Join-Path $stageDir 'app\Soralus.exe')
+
+          $vst3Bundles = Get-ChildItem -Path 'target\bundles' | Where-Object { $_.Extension -eq '.vst3' }
+          if (-not $vst3Bundles) {
+            throw "No VST3 bundles found in target\bundles"
           }
-          Compress-Archive -Path stage\plugins\* -DestinationPath "dist\soralus-$tag-$os-plugins.zip" -Force
-          Compress-Archive -Path target\release\soralus-standalone.exe -DestinationPath "dist\soralus-$tag-$os-standalone.zip" -Force
-          Compress-Archive -Path target\release\soralus-mcp.exe -DestinationPath "dist\soralus-$tag-$os-mcp.zip" -Force
+          foreach ($bundle in $vst3Bundles) {
+            Copy-Item -Recurse -Force $bundle.FullName (Join-Path $stageDir 'vst3')
+          }
+
+          $clapBundles = Get-ChildItem -Path 'target\bundles' | Where-Object { $_.Extension -eq '.clap' }
+          if (-not $clapBundles) {
+            throw "No CLAP bundles found in target\bundles"
+          }
+          foreach ($bundle in $clapBundles) {
+            Copy-Item -Recurse -Force $bundle.FullName (Join-Path $stageDir 'clap')
+          }
+
+          # 2. Locate Inno Setup compiler (pre-installed on windows-latest; fallback to Chocolatey)
+          $iscc = $null
+          $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($cmd) {
+            $iscc = $cmd.Source
+          } else {
+            foreach ($candidate in @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )) {
+              if (Test-Path $candidate) {
+                $iscc = $candidate
+                break
+              }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install Inno Setup via Chocolatey"
+            }
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+
+          # 3. Build all-in-one Windows .exe installer (App + VST3 + CLAP)
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DNumericVersion=$numericVersion" `
+            "/DAppTag=$tag" `
+            "/DRepoRoot=$repoRoot" `
+            "/DStageDir=$stageDir" `
+            "/DOutputDir=$outDir" `
+            "/DOutputBaseFilename=soralus-$tag-$os" `
+            '.github\packaging\soralus.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          $installerPath = Join-Path $outDir "soralus-$tag-$os.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected Windows installer not found at $installerPath"
+          }
+
+          # 4. MCP server binary
+          Compress-Archive -Path 'target\release\soralus-mcp.exe' -DestinationPath (Join-Path $outDir "soralus-$tag-$os-mcp.zip") -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7

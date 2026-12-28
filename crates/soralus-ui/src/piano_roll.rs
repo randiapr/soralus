@@ -1,9 +1,9 @@
 use crate::ruler::{KEYBOARD_W, TIMEFRAME_BAR_H, choose_time_step, format_timecode};
-use crate::{DragOrigin, Palette, SoralusEditorUi, TimeframeMode};
+use crate::{DragOrigin, Palette, PlayheadScrubState, SoralusEditorUi, TimeframeMode};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use soralus_core::{
-    AlgorithmMode, AudioModificationId, AudioSourceData, BlobKind, EditTool, NoteBlob,
-    NoteBlobEdit, SibilanceSpan, SoralusSharedState, TempoMap, midi_to_note_name,
+    AlgorithmMode, AudioCommand, AudioModificationId, AudioSourceData, BlobKind, EditTool,
+    NoteBlob, NoteBlobEdit, SibilanceSpan, SoralusSharedState, TempoMap, midi_to_note_name,
 };
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ struct RenderableRegion {
 pub(crate) fn draw_piano_roll(
     editor: &mut SoralusEditorUi,
     ui: &mut egui::Ui,
-    shared: &SoralusSharedState,
+    shared: &Arc<SoralusSharedState>,
     pitch_center: f32,
     global_formant: f32,
 ) {
@@ -33,12 +33,51 @@ pub(crate) fn draw_piano_roll(
         raw_avail.x.max(200.0),
         (raw_avail.y - TIMEFRAME_BAR_H).max(96.0),
     );
-    let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(available, Sense::hover());
 
     let keyboard_rect = Rect::from_min_size(rect.min, Vec2::new(KEYBOARD_W, rect.height()));
     let canvas_rect = Rect::from_min_max(Pos2::new(rect.min.x + KEYBOARD_W, rect.min.y), rect.max);
+    let keyboard_resp = ui.interact(
+        keyboard_rect,
+        ui.scope_id().with("soralus_piano_keyboard"),
+        Sense::click_and_drag(),
+    );
+    let response = ui.interact(
+        canvas_rect,
+        ui.scope_id().with("soralus_piano_canvas"),
+        Sense::click_and_drag(),
+    );
     editor.last_canvas_width = canvas_rect.width().max(120.0);
     editor.last_canvas_height = canvas_rect.height().max(96.0);
+
+    // Audition piano reference tone when clicking or glissando-dragging across the piano keyboard.
+    let y_to_midi = |y: f32| -> i32 {
+        (editor.top_midi - (y - keyboard_rect.min.y) / editor.px_per_semitone.max(1.0))
+            .round()
+            .clamp(0.0, 127.0) as i32
+    };
+    if keyboard_resp.is_pointer_button_down_on() || keyboard_resp.dragged() {
+        if let Some(pos) = keyboard_resp.interact_pointer_pos() {
+            let midi = y_to_midi(pos.y);
+            if editor.pressed_piano_key != Some(midi) {
+                editor.pressed_piano_key = Some(midi);
+                shared.audition_piano_key(midi as u8);
+                ui.ctx().request_repaint();
+            }
+        }
+    } else if keyboard_resp.clicked() && editor.pressed_piano_key.is_none() {
+        if let Some(pos) = keyboard_resp.interact_pointer_pos() {
+            let midi = y_to_midi(pos.y);
+            shared.audition_piano_key(midi as u8);
+            ui.ctx().request_repaint();
+        }
+    } else if editor.pressed_piano_key.is_some()
+        && (keyboard_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()))
+    {
+        editor.pressed_piano_key = None;
+        shared.stop_piano_key();
+        ui.ctx().request_repaint();
+    }
 
     // Universal DAW cursor-anchored zoom & pan:
     // - Trackpad pinch -> cursor-anchored horizontal time zoom
@@ -46,7 +85,7 @@ pub(crate) fn draw_piano_roll(
     // - Cmd/Ctrl/Alt + Scroll -> cursor-anchored horizontal time zoom
     // - Shift + Scroll -> horizontal pan
     // - Plain scroll -> vertical pitch pan & horizontal timeline pan
-    if response.hovered() {
+    if response.hovered() || keyboard_resp.hovered() {
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         let anchor_x = hover_pos.map_or(canvas_rect.width() * 0.5, |p| {
             (p.x - canvas_rect.min.x).clamp(0.0, canvas_rect.width())
@@ -87,7 +126,7 @@ pub(crate) fn draw_piano_roll(
     }
 
     // Snapshot lightweight region & blob views once per frame
-    let (tempo_map, regions) = shared.read_document(|doc| {
+    let (tempo_map, doc_dur, regions) = shared.read_document(|doc| {
         let mut out = Vec::with_capacity(doc.regions.len());
         for region in doc.regions.values() {
             let Some(m) = doc.modifications.get(&region.modification_id) else {
@@ -107,7 +146,7 @@ pub(crate) fn draw_piano_roll(
                 blobs: doc.effective_blobs_for_modification(m.id),
             });
         }
-        (doc.tempo_map.clone(), out)
+        (doc.tempo_map.clone(), doc.total_duration_seconds(), out)
     });
 
     let painter = ui.painter_at(rect);
@@ -237,21 +276,22 @@ pub(crate) fn draw_piano_roll(
                 (AlgorithmMode::PolyphonicDna, "Vocal Harmony (DNA)"),
             ] {
                 if ui.button(label).clicked() {
-                    shared.set_algorithm_mode(mode);
-                    editor.selected = None;
+                    editor.spawn_algorithm_change(Arc::clone(shared), mode);
                     ui.close();
                 }
             }
         });
     });
 
-    // Handle pointer interactions (select, double-click snap, drag pitch/timing/gain/formant)
+    // Handle pointer interactions (playhead line drag + select/snap/drag blobs)
     let hit_clean = hit_blob.map(|(m, b, sr, _)| (m, b, sr));
     handle_blob_interaction(
         editor,
         ui,
         shared,
         &response,
+        canvas_rect,
+        doc_dur,
         hit_clean,
         &regions,
         pitch_center,
@@ -268,7 +308,7 @@ pub(crate) fn draw_piano_roll(
                 Pos2::new(playhead_x, canvas_rect.min.y),
                 Pos2::new(playhead_x, canvas_rect.max.y),
             ],
-            Stroke::new(1.5, Palette::PLAYHEAD),
+            Stroke::new(1.8, Palette::PLAYHEAD),
         );
     }
 
@@ -351,11 +391,11 @@ fn draw_pitch_lanes_and_keyboard(
                 Pos2::new(canvas_rect.max.x, y_bot),
             ],
             Stroke::new(
-                if midi.rem_euclid(12) == 0 { 1.0 } else { 0.5 },
+                if midi.rem_euclid(12) == 0 { 1.1 } else { 0.7 },
                 if midi.rem_euclid(12) == 0 {
                     Palette::GRID_BAR
                 } else {
-                    Color32::from_rgb(32, 36, 46)
+                    Palette::GRID_BEAT
                 },
             ),
         );
@@ -364,32 +404,39 @@ fn draw_pitch_lanes_and_keyboard(
             Pos2::new(keyboard_rect.min.x, y_top),
             Pos2::new(keyboard_rect.max.x, y_bot),
         );
-        let key_fill = if black {
-            Color32::from_rgb(24, 26, 34)
+        let is_pressed = editor.pressed_piano_key == Some(midi);
+        let key_fill = if is_pressed {
+            Palette::ACCENT_CYAN
+        } else if black {
+            Color32::from_rgb(42, 47, 58)
         } else {
-            Color32::from_rgb(212, 216, 226)
+            Color32::from_rgb(252, 253, 255)
         };
         painter.rect_filled(key_rect, 0.0, key_fill);
         painter.line_segment(
             [key_rect.left_bottom(), key_rect.right_bottom()],
-            Stroke::new(0.6, Palette::BORDER),
+            Stroke::new(0.7, Color32::from_rgb(186, 193, 206)),
         );
 
-        if midi.rem_euclid(12) == 0 {
+        if is_pressed || midi.rem_euclid(12) == 0 {
             let label = midi_to_note_name(midi as f32);
             painter.text(
                 Pos2::new(key_rect.max.x - 6.0, key_rect.center().y),
                 Align2::RIGHT_CENTER,
                 label,
                 FontId::monospace(10.0),
-                Color32::from_rgb(30, 34, 42),
+                if is_pressed {
+                    Color32::from_rgb(12, 16, 22)
+                } else {
+                    Color32::from_rgb(38, 44, 56)
+                },
             );
         }
     }
 
     painter.line_segment(
         [keyboard_rect.right_top(), keyboard_rect.right_bottom()],
-        Stroke::new(1.0, Palette::BORDER),
+        Stroke::new(1.1, Color32::from_rgb(142, 152, 170)),
     );
 }
 
@@ -493,7 +540,7 @@ fn draw_sibilance_regions(
                 Align2::CENTER_TOP,
                 "S",
                 FontId::monospace(9.0),
-                Color32::from_rgba_unmultiplied(170, 200, 245, 140),
+                Color32::from_rgb(56, 104, 178),
             );
         }
     }
@@ -549,7 +596,9 @@ fn blob_screen_rect(
         canvas_rect.min.x + ((start_sec - editor.scroll_seconds) as f32) * editor.px_per_second;
     let x1 = (x0 + (dur_sec as f32) * editor.px_per_second).max(x0 + 8.0);
     let cy = midi_to_y(editor, canvas_rect, blob.effective_midi());
-    let half_h = (editor.px_per_semitone * 0.44 * blob.rms_level.clamp(0.45, 1.0)).max(5.0);
+    let max_half_h = (editor.px_per_semitone * 0.44).max(3.0);
+    let half_h =
+        (editor.px_per_semitone * 0.42 * blob.rms_level.clamp(0.45, 1.0)).clamp(3.0, max_half_h);
     Rect::from_min_max(Pos2::new(x0, cy - half_h), Pos2::new(x1, cy + half_h))
 }
 
@@ -578,13 +627,13 @@ fn draw_note_blob(
         painter.rect_stroke(
             ghost_rect,
             CornerRadius::same(7),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 190, 210, 70)),
+            Stroke::new(1.1, Color32::from_rgba_unmultiplied(76, 88, 110, 135)),
             egui::StrokeKind::Inside,
         );
     }
 
     let base_color = if blob.muted {
-        Color32::from_rgb(95, 102, 118)
+        Color32::from_rgb(168, 176, 190)
     } else if edited {
         Palette::ACCENT_CYAN
     } else if blob.kind == BlobKind::Polyphonic {
@@ -596,20 +645,20 @@ fn draw_note_blob(
     };
 
     let alpha = if blob.muted {
-        if is_selected { 125 } else { 80 }
+        if is_selected { 195 } else { 150 }
     } else if is_selected {
-        225
+        250
     } else {
-        175
+        228
     };
     let fill =
         Color32::from_rgba_unmultiplied(base_color.r(), base_color.g(), base_color.b(), alpha);
     let border = if is_selected {
-        Stroke::new(2.0, Color32::WHITE)
+        Stroke::new(2.2, Color32::from_rgb(18, 22, 32))
     } else if blob.muted {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(180, 185, 200, 90))
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(92, 102, 118, 160))
     } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90))
+        Stroke::new(1.1, Color32::from_rgba_unmultiplied(28, 34, 46, 145))
     };
 
     painter.rect(
@@ -638,11 +687,11 @@ fn draw_note_blob(
             .collect();
         painter.add(egui::Shape::line(
             points,
-            Stroke::new(1.4, Color32::from_rgb(20, 24, 32)),
+            Stroke::new(1.6, Color32::from_rgb(16, 20, 28)),
         ));
     }
 
-    // Label when blob is wide enough (include [M] for muted or F±x for formant shifts)
+    // Label when blob is wide enough (clipped inside the capsule so text never spills outside)
     if rect.width() > 38.0 {
         let mut label = if blob.kind == BlobKind::Percussive {
             "Vox".to_string()
@@ -654,31 +703,74 @@ fn draw_note_blob(
         } else if blob.formant_shift_semitones.abs() >= 0.1 {
             let _ = write!(label, " F{:+.0}", blob.formant_shift_semitones);
         }
-        painter.text(
+        let label_painter = painter.with_clip_rect(rect.shrink2(Vec2::new(3.0, 0.0)));
+        label_painter.text(
             Pos2::new(rect.min.x + 6.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::monospace(10.0),
             if blob.muted {
-                Color32::from_rgb(220, 224, 232)
+                Color32::from_rgb(48, 54, 66)
             } else {
-                Color32::from_rgb(16, 18, 24)
+                Color32::from_rgb(14, 18, 26)
             },
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_blob_interaction(
     editor: &mut SoralusEditorUi,
-    ui: &egui::Ui,
+    ui: &mut egui::Ui,
     shared: &SoralusSharedState,
     response: &egui::Response,
+    canvas_rect: Rect,
+    doc_dur: f64,
     hit_blob: Option<(AudioModificationId, NoteBlob, f64)>,
     regions: &[RenderableRegion],
     pitch_center: f32,
     global_formant: f32,
 ) {
+    let sr = shared.sample_rate().max(1.0);
+    let max_samples = (doc_dur * sr).round().max(0.0) as i64;
+    let x_to_sample = |x: f32| -> i64 {
+        let sec = (editor.scroll_seconds
+            + f64::from(x - canvas_rect.min.x) / f64::from(editor.px_per_second.max(1.0)))
+        .max(0.0);
+        let raw = (sec * sr).round() as i64;
+        if max_samples > 0 {
+            raw.clamp(0, max_samples)
+        } else {
+            raw.max(0)
+        }
+    };
+
+    if editor.playhead_scrub.is_scrubbing() {
+        if response.dragged() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                shared.seek_playhead(x_to_sample(pos.x));
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+        if response.drag_stopped() {
+            let final_sample = response
+                .interact_pointer_pos()
+                .map_or_else(|| shared.playhead_samples(), |pos| x_to_sample(pos.x));
+            shared.seek_playhead(final_sample);
+            if let PlayheadScrubState::Scrubbing {
+                resume_on_release: true,
+            } = editor.playhead_scrub
+                && (max_samples == 0 || final_sample < max_samples)
+            {
+                shared.send_audio_command(AudioCommand::StandalonePlay);
+            }
+            editor.playhead_scrub = PlayheadScrubState::Idle;
+            ui.ctx().request_repaint();
+            return;
+        }
+    }
+
     if response.double_clicked()
         && let Some((mod_id, mut blob, _)) = hit_blob.clone()
     {
@@ -695,6 +787,7 @@ fn handle_blob_interaction(
                 editor.drag_origin = Some(DragOrigin {
                     mod_id,
                     blob_id: blob.id,
+                    detected_midi: blob.detected_midi,
                     start_pitch_offset: blob.pitch_offset_semitones,
                     start_fine_cents: blob.fine_cents,
                     start_formant_shift: blob.formant_shift_semitones,
@@ -705,6 +798,22 @@ fn handle_blob_interaction(
                 });
             }
             shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
+        } else if let Some(pos) = response.interact_pointer_pos() {
+            let playhead_sec = shared.playhead_samples() as f64 / sr;
+            let playhead_x = canvas_rect.min.x
+                + ((playhead_sec - editor.scroll_seconds) as f32) * editor.px_per_second;
+            if pos.x >= canvas_rect.min.x && (pos.x - playhead_x).abs() <= 8.0 {
+                let resume_on_release = shared.is_standalone_playing();
+                if resume_on_release {
+                    shared.send_audio_command(AudioCommand::StandaloneStop);
+                }
+                editor.playhead_scrub = PlayheadScrubState::Scrubbing { resume_on_release };
+                shared.seek_playhead(x_to_sample(pos.x));
+                ui.ctx().request_repaint();
+                return;
+            }
+            editor.selected = None;
+            editor.drag_origin = None;
         } else {
             editor.selected = None;
             editor.drag_origin = None;
@@ -737,15 +846,15 @@ fn handle_blob_interaction(
         match editor.tool {
             EditTool::Pitch => {
                 let delta_st = -delta.y / editor.px_per_semitone;
-                if editor.snap_semitone && !fine_mod {
-                    pitch_offset = (origin.start_pitch_offset + delta_st)
-                        .round()
-                        .clamp(-24.0, 24.0);
-                } else {
-                    let raw = (origin.start_pitch_offset + delta_st).clamp(-24.0, 24.0);
-                    pitch_offset = raw.trunc();
-                    fine_cents = ((raw - pitch_offset) * 100.0).clamp(-100.0, 100.0);
-                }
+                let (next_offset, next_cents) = compute_pitch_drag(
+                    origin.detected_midi,
+                    origin.start_pitch_offset,
+                    origin.start_fine_cents,
+                    delta_st,
+                    editor.snap_semitone && !fine_mod,
+                );
+                pitch_offset = next_offset;
+                fine_cents = next_cents;
             }
             EditTool::Timing => {
                 let delta_sec = f64::from(delta.x) / f64::from(editor.px_per_second);
@@ -778,5 +887,98 @@ fn handle_blob_interaction(
         && let Some(origin) = editor.drag_origin.take()
     {
         shared.audition_blob(origin.mod_id, origin.blob_id, pitch_center, global_formant);
+    }
+}
+
+/// Compute `(pitch_offset_semitones, fine_cents)` for a vertical pitch drag.
+///
+/// When `snap_semitone` is enabled, snaps the resulting **absolute MIDI pitch**
+/// (`detected_midi + pitch_offset + fine_cents/100`) to an exact integer semitone
+/// with `0` cents so the note bar sits centered inside its piano-roll lane rather
+/// than crossing the horizontal semitone boundary line.
+#[must_use]
+pub(crate) fn compute_pitch_drag(
+    detected_midi: f32,
+    start_pitch_offset: f32,
+    start_fine_cents: f32,
+    delta_st: f32,
+    snap_semitone: bool,
+) -> (f32, f32) {
+    let start_total = start_pitch_offset + start_fine_cents / 100.0;
+    if snap_semitone {
+        let target_midi = (detected_midi + start_total + delta_st).round();
+        let offset = (target_midi - detected_midi).clamp(-24.0, 24.0);
+        (offset, 0.0)
+    } else {
+        let raw = (start_total + delta_st).clamp(-24.0, 24.0);
+        let offset = raw.trunc();
+        let cents = ((raw - offset) * 100.0).clamp(-100.0, 100.0);
+        (offset, cents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_pitch_drag_centers_off_pitch_note_inside_semitone_lane() {
+        // Example from real vocal take: G4 -37c (MIDI 66.63) sits near the F#4/G4 line (66.50).
+        let detected = 66.63_f32;
+
+        // Dragging slightly with Snap enabled snaps straight to exact G4 (67.0, 0c).
+        let (off0, cents0) = compute_pitch_drag(detected, 0.0, 0.0, 0.1, true);
+        assert!((cents0).abs() < 1e-6);
+        assert!(((detected + off0) - 67.0).abs() < 1e-4);
+
+        // Dragging up ~1 semitone snaps to exact G#4 (68.0, 0c), never G#4 -37c (67.63).
+        let (off1, cents1) = compute_pitch_drag(detected, 0.0, 0.0, 1.0, true);
+        assert!((cents1).abs() < 1e-6);
+        assert!(((detected + off1) - 68.0).abs() < 1e-4);
+
+        // Verify snapped blob rect stays strictly inside its lane boundaries at all vertical zooms.
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let reg = RenderableRegion {
+            mod_id: 1,
+            start_sec: 0.0,
+            duration_sec: 2.0,
+            mod_offset_sec: 0.0,
+            sample_rate: 48_000.0,
+            peaks: Arc::new(Vec::new()),
+            sibilance_regions: Vec::new(),
+            blobs: Vec::new(),
+        };
+        let blob = NoteBlob {
+            id: 1,
+            source_id: 1,
+            start_sample: 0,
+            duration_samples: 24_000,
+            detected_midi: detected,
+            pitch_offset_semitones: off0,
+            fine_cents: cents0,
+            formant_shift_semitones: 0.0,
+            time_offset_samples: 0,
+            gain_db: 0.0,
+            muted: false,
+            rms_level: 1.0,
+            sibilance_ratio: 0.0,
+            kind: BlobKind::Melodic,
+            pitch_contour: Vec::new(),
+            harmonic_track: None,
+        };
+        for ppst in [10.0_f32, 16.0, 22.0, 40.0, 56.0] {
+            let mut editor = SoralusEditorUi::new();
+            editor.px_per_semitone = ppst;
+            editor.top_midi = 75.0;
+            let rect = blob_screen_rect(&editor, canvas, &reg, &blob);
+            let lane_top = midi_to_y(&editor, canvas, 67.5);
+            let lane_bot = midi_to_y(&editor, canvas, 66.5);
+            assert!(
+                rect.min.y > lane_top && rect.max.y < lane_bot,
+                "snapped blob crossed lane border at ppst={ppst}: rect=({}..{}) vs lane=({lane_top}..{lane_bot})",
+                rect.min.y,
+                rect.max.y
+            );
+        }
     }
 }

@@ -13,9 +13,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Reverse-DNS ARA 2 Factory ID for Soralus.
-pub const ARA_FACTORY_ID: &str = "com.soralus.audio.ara";
+pub const ARA_FACTORY_ID: &str = "com.apraware.soralus.ara";
 /// Reverse-DNS ARA 2 Document Archive ID for Soralus.
-pub const ARA_ARCHIVE_ID: &str = "com.soralus.audio.archive.v1";
+pub const ARA_ARCHIVE_ID: &str = "com.apraware.soralus.archive.v1";
 
 /// Process-lifetime pinned extension binding kept alive for host calls.
 #[allow(unsafe_code)]

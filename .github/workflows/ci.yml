@@ -81,7 +81,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build Standalone binary
-        run: cargo build -p soralus-plugin --features standalone --bin soralus-standalone
+        run: cargo build -p soralus-plugin --features standalone --bin soralus
 
       - name: Build VST3 plugin
         run: cargo build -p soralus-plugin --no-default-features --features vst3

@@ -1,4 +1,4 @@
-use crate::{Palette, SoralusEditorUi, TimeframeMode};
+use crate::{Palette, PlayheadScrubState, SoralusEditorUi, TimeframeMode};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use soralus_core::{AudioCommand, SoralusSharedState};
 
@@ -55,8 +55,7 @@ pub(crate) fn draw_tempo_ruler(
     shared: &SoralusSharedState,
 ) {
     let available = ui.available_width().max(200.0);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(available, RULER_H), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(available, RULER_H), Sense::hover());
     let painter = ui.painter_at(rect);
 
     // Background & bottom border
@@ -66,16 +65,89 @@ pub(crate) fn draw_tempo_ruler(
         Stroke::new(1.0, Palette::BORDER),
     );
 
-    let (bpm, (num, den), tempo_map) = shared.read_document(|doc| {
+    let (bpm, (num, den), tempo_map, doc_dur) = shared.read_document(|doc| {
         let bpm = doc.tempo_map.bpm_at_seconds(0.0);
         let sig = doc.tempo_map.time_signature_at_beat(0.0);
-        (bpm, sig, doc.tempo_map.clone())
+        (
+            bpm,
+            sig,
+            doc.tempo_map.clone(),
+            doc.total_duration_seconds(),
+        )
     });
 
-    let playhead_sec = shared.playhead_samples() as f64 / shared.sample_rate().max(1.0);
+    let corner_rect = Rect::from_min_size(rect.min, Vec2::new(KEYBOARD_W, RULER_H));
+    let zoom_rect = Rect::from_min_max(
+        Pos2::new(
+            (rect.max.x - ZOOM_STRIP_W).max(corner_rect.max.x),
+            rect.min.y,
+        ),
+        rect.max,
+    );
+    let timeline_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + KEYBOARD_W, rect.min.y),
+        Pos2::new(zoom_rect.min.x, rect.max.y),
+    );
+
+    // Click / drag on timeline ruler seeks & scrubs playhead cleanly.
+    let timeline_resp = ui.interact(
+        timeline_rect,
+        ui.scope_id().with("soralus_ruler_timeline"),
+        Sense::click_and_drag(),
+    );
+    let sr = shared.sample_rate().max(1.0);
+    let max_samples = (doc_dur * sr).round().max(0.0) as i64;
+    let x_to_sample = |x: f32| -> i64 {
+        let sec = (editor.scroll_seconds
+            + f64::from(x - timeline_rect.min.x) / f64::from(editor.px_per_second.max(1.0)))
+        .max(0.0);
+        let raw = (sec * sr).round() as i64;
+        if max_samples > 0 {
+            raw.clamp(0, max_samples)
+        } else {
+            raw.max(0)
+        }
+    };
+
+    if timeline_resp.drag_started() {
+        let resume_on_release = shared.is_standalone_playing();
+        if resume_on_release {
+            shared.send_audio_command(AudioCommand::StandaloneStop);
+        }
+        editor.playhead_scrub = PlayheadScrubState::Scrubbing { resume_on_release };
+        if let Some(pos) = timeline_resp.interact_pointer_pos() {
+            shared.seek_playhead(x_to_sample(pos.x));
+        }
+        ui.ctx().request_repaint();
+    } else if timeline_resp.dragged() {
+        if let Some(pos) = timeline_resp.interact_pointer_pos() {
+            shared.seek_playhead(x_to_sample(pos.x));
+        }
+        ui.ctx().request_repaint();
+    } else if timeline_resp.drag_stopped() {
+        let final_sample = timeline_resp
+            .interact_pointer_pos()
+            .map_or_else(|| shared.playhead_samples(), |pos| x_to_sample(pos.x));
+        shared.seek_playhead(final_sample);
+        if let PlayheadScrubState::Scrubbing {
+            resume_on_release: true,
+        } = editor.playhead_scrub
+            && (max_samples == 0 || final_sample < max_samples)
+        {
+            shared.send_audio_command(AudioCommand::StandalonePlay);
+        }
+        editor.playhead_scrub = PlayheadScrubState::Idle;
+        ui.ctx().request_repaint();
+    } else if timeline_resp.clicked()
+        && let Some(pos) = timeline_resp.interact_pointer_pos()
+    {
+        shared.seek_playhead(x_to_sample(pos.x));
+        ui.ctx().request_repaint();
+    }
+
+    let playhead_sec = shared.playhead_samples() as f64 / sr;
 
     // Left corner badge: live playhead timecode + tempo; clicking cycles Bars+Time / Time / Bars.
-    let corner_rect = Rect::from_min_size(rect.min, Vec2::new(KEYBOARD_W, RULER_H));
     painter.rect_filled(corner_rect, 0.0, Color32::from_rgb(20, 22, 30));
     painter.line_segment(
         [corner_rect.right_top(), corner_rect.right_bottom()],
@@ -111,20 +183,12 @@ pub(crate) fn draw_tempo_ruler(
         editor.timeframe_mode = editor.timeframe_mode.next();
     }
 
-    let zoom_rect = Rect::from_min_max(
-        Pos2::new(
-            (rect.max.x - ZOOM_STRIP_W).max(corner_rect.max.x),
-            rect.min.y,
-        ),
-        rect.max,
-    );
-    let timeline_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + KEYBOARD_W, rect.min.y),
-        Pos2::new(zoom_rect.min.x, rect.max.y),
-    );
-
-    // Auto-scroll when Follow Playhead is enabled during DAW or standalone playback.
-    if editor.follow_playhead && (shared.is_standalone_playing() || shared.is_daw_playing()) {
+    // Auto-scroll when Follow Playhead is enabled during DAW or local playback
+    // (paused while the user is actively dragging/scrubbing the playhead marker).
+    if editor.follow_playhead
+        && !editor.playhead_scrub.is_scrubbing()
+        && (shared.is_standalone_playing() || shared.is_daw_playing())
+    {
         let visible_dur =
             f64::from(timeline_rect.width().max(1.0)) / f64::from(editor.px_per_second);
         if playhead_sec > editor.scroll_seconds + visible_dur * 0.85
@@ -134,17 +198,12 @@ pub(crate) fn draw_tempo_ruler(
         }
     }
 
-    // Click / drag on ruler seeks standalone playhead
-    if (response.clicked() || response.dragged())
-        && let Some(pos) = response.interact_pointer_pos()
-        && pos.x >= timeline_rect.min.x
-        && pos.x < timeline_rect.max.x
-    {
-        let sec = editor.scroll_seconds
-            + f64::from(pos.x - timeline_rect.min.x) / f64::from(editor.px_per_second);
-        let sample = (sec.max(0.0) * shared.sample_rate()).round() as i64;
-        shared.send_audio_command(AudioCommand::StandaloneSeek(sample));
-    }
+    // Bright timeline strip background so bar numbers, timecodes, and red playhead pop clearly.
+    painter.rect_filled(timeline_rect, 0.0, Color32::from_rgb(232, 236, 243));
+    painter.line_segment(
+        [timeline_rect.left_bottom(), timeline_rect.right_bottom()],
+        Stroke::new(1.0, Color32::from_rgb(164, 174, 190)),
+    );
 
     let visible_start_sec = editor.scroll_seconds;
     let visible_end_sec =
@@ -166,7 +225,7 @@ pub(crate) fn draw_tempo_ruler(
                 Pos2::new(timeline_rect.min.x, mid_y),
                 Pos2::new(timeline_rect.max.x, mid_y),
             ],
-            Stroke::new(0.6, Color32::from_rgb(38, 42, 54)),
+            Stroke::new(0.7, Color32::from_rgb(196, 204, 216)),
         );
     }
 
@@ -200,11 +259,11 @@ pub(crate) fn draw_tempo_ruler(
             painter.line_segment(
                 [Pos2::new(x, tick_top), Pos2::new(x, lane_bot)],
                 Stroke::new(
-                    if is_bar { 1.1 } else { 0.7 },
+                    if is_bar { 1.1 } else { 0.8 },
                     if is_bar {
-                        Palette::GRID_BAR
+                        Color32::from_rgb(112, 124, 144)
                     } else {
-                        Palette::GRID_BEAT
+                        Color32::from_rgb(172, 180, 194)
                     },
                 ),
             );
@@ -215,7 +274,7 @@ pub(crate) fn draw_tempo_ruler(
                     Align2::LEFT_TOP,
                     format!("{bar_num}"),
                     FontId::monospace(9.5),
-                    Color32::from_rgb(198, 206, 222),
+                    Color32::from_rgb(32, 38, 50),
                 );
             }
         }
@@ -249,11 +308,11 @@ pub(crate) fn draw_tempo_ruler(
             painter.line_segment(
                 [Pos2::new(x, tick_top), Pos2::new(x, lane_bot)],
                 Stroke::new(
-                    if is_major { 1.0 } else { 0.6 },
+                    if is_major { 1.0 } else { 0.7 },
                     if is_major {
-                        Color32::from_rgb(94, 114, 140)
+                        Color32::from_rgb(112, 128, 152)
                     } else {
-                        Color32::from_rgb(46, 52, 66)
+                        Color32::from_rgb(176, 184, 198)
                     },
                 ),
             );
@@ -263,7 +322,7 @@ pub(crate) fn draw_tempo_ruler(
                     Align2::LEFT_TOP,
                     format_timecode(sec, major_step < 0.2),
                     FontId::monospace(9.0),
-                    Color32::from_rgb(142, 184, 212),
+                    Color32::from_rgb(42, 92, 136),
                 );
             }
         }
@@ -409,22 +468,22 @@ pub(crate) fn draw_timeframe_overview(
     let visible_end = editor.scroll_seconds + visible_dur;
     let total_dur = doc_dur.max(visible_end).max(4.0);
 
-    // Draw overview track background & miniature vocal blobs
+    // Draw bright overview track background & vivid miniature vocal blobs
     painter.rect_filled(
         track_rect,
         CornerRadius::same(3),
-        Color32::from_rgb(26, 29, 38),
+        Color32::from_rgb(234, 238, 245),
     );
     for &(start, dur, edited, muted) in &mini_blobs {
         let x0 = track_rect.min.x + (start / total_dur) as f32 * track_rect.width();
         let x1 = (track_rect.min.x + ((start + dur) / total_dur) as f32 * track_rect.width())
             .max(x0 + 2.0);
         let col = if muted {
-            Color32::from_rgb(80, 86, 98)
+            Color32::from_rgb(148, 156, 170)
         } else if edited {
-            Color32::from_rgba_unmultiplied(66, 204, 214, 145)
+            Color32::from_rgba_unmultiplied(34, 178, 194, 200)
         } else {
-            Color32::from_rgba_unmultiplied(238, 146, 62, 130)
+            Color32::from_rgba_unmultiplied(235, 134, 42, 200)
         };
         painter.rect_filled(
             Rect::from_min_max(
@@ -458,8 +517,8 @@ pub(crate) fn draw_timeframe_overview(
     painter.rect(
         thumb_rect,
         CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(110, 156, 210, 48),
-        Stroke::new(1.0, Color32::from_rgb(122, 168, 224)),
+        Color32::from_rgba_unmultiplied(44, 112, 204, 48),
+        Stroke::new(1.2, Color32::from_rgb(44, 112, 204)),
         egui::StrokeKind::Inside,
     );
 

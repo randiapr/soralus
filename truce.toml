@@ -2,7 +2,7 @@
 
 [vendor]
 name = "Soralus Audio"
-id = "com.soralus"
+id = "com.apraware"
 url = "https://github.com/randiapr/soralus"
 au_manufacturer = "Srlu"
 

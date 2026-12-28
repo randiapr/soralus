@@ -18,9 +18,9 @@ REF_LINK_RE = re.compile(r"^\[([^\]]+)\]:\s+(\S+)\s*$")
 DOWNLOADS_NOTE = (
     "### Downloads\n"
     "Publishing this draft release automatically triggers the **Release Binaries** "
-    "workflow to build and attach packaged plugin bundles & binaries for macOS and "
-    "Windows (`Soralus.app`, VST3, AU v2, CLAP, `soralus-standalone`, `soralus-mcp`, "
-    "and `SHA256SUMS.txt`)."
+    "workflow to build and attach all-in-one installers (Desktop App + DAW plugins) "
+    "and MCP server binaries for macOS (`.dmg` with `Soralus.app`, VST3, AU v2, CLAP) "
+    "and Windows (`.exe` with `Soralus.exe`, VST3, CLAP), plus `soralus-mcp` and `SHA256SUMS.txt`."
 )
 
 

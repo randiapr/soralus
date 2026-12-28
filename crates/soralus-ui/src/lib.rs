@@ -12,8 +12,8 @@ mod ruler;
 
 use egui::{Color32, RichText, Stroke, Vec2};
 use soralus_core::{
-    AlgorithmMode, AudioCommand, AudioModificationId, EditTool, NoteBlobId, SoralusSharedState,
-    VocalInputType,
+    AlgorithmMode, AudioCommand, AudioModificationId, EditTool, LoadingProgress, NoteBlobId,
+    SoralusSharedState, VocalInputType,
 };
 use std::sync::{Arc, Mutex};
 use truce_core::editor::{PluginContext, PluginContextReadF32};
@@ -61,20 +61,20 @@ pub trait SoralusParamsBridge: Params {
 pub(crate) struct Palette;
 
 impl Palette {
-    pub const BG_DARK: Color32 = Color32::from_rgb(18, 20, 26);
+    pub const BG_DARK: Color32 = Color32::from_rgb(238, 241, 246);
     pub const BG_PANEL: Color32 = Color32::from_rgb(24, 27, 35);
     pub const BG_DECK: Color32 = Color32::from_rgb(20, 23, 30);
-    pub const BG_LANE_WHITE: Color32 = Color32::from_rgb(28, 31, 40);
-    pub const BG_LANE_BLACK: Color32 = Color32::from_rgb(21, 24, 31);
-    pub const GRID_BAR: Color32 = Color32::from_rgb(64, 70, 86);
-    pub const GRID_BEAT: Color32 = Color32::from_rgb(42, 46, 58);
-    pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(238, 146, 62);
-    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(66, 204, 214);
-    pub const ACCENT_GREEN: Color32 = Color32::from_rgb(72, 208, 128);
-    pub const ACCENT_PURPLE: Color32 = Color32::from_rgb(168, 124, 240);
-    pub const PLAYHEAD: Color32 = Color32::from_rgb(255, 92, 92);
-    pub const WAVEFORM: Color32 = Color32::from_rgba_premultiplied(110, 128, 165, 58);
-    pub const SIBILANCE: Color32 = Color32::from_rgba_premultiplied(18, 24, 34, 32);
+    pub const BG_LANE_WHITE: Color32 = Color32::from_rgb(245, 247, 250);
+    pub const BG_LANE_BLACK: Color32 = Color32::from_rgb(227, 232, 240);
+    pub const GRID_BAR: Color32 = Color32::from_rgb(148, 158, 176);
+    pub const GRID_BEAT: Color32 = Color32::from_rgb(204, 211, 222);
+    pub const ACCENT_ORANGE: Color32 = Color32::from_rgb(235, 134, 42);
+    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 178, 194);
+    pub const ACCENT_GREEN: Color32 = Color32::from_rgb(52, 184, 110);
+    pub const ACCENT_PURPLE: Color32 = Color32::from_rgb(142, 98, 224);
+    pub const PLAYHEAD: Color32 = Color32::from_rgb(228, 46, 56);
+    pub const WAVEFORM: Color32 = Color32::from_rgba_premultiplied(45, 52, 64, 95);
+    pub const SIBILANCE: Color32 = Color32::from_rgba_premultiplied(8, 14, 23, 28);
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(152, 160, 178);
     pub const BORDER: Color32 = Color32::from_rgb(48, 53, 66);
 }
@@ -151,6 +151,22 @@ impl TimeframeMode {
     }
 }
 
+/// Active playhead scrubbing state while dragging the playhead marker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlayheadScrubState {
+    #[default]
+    Idle,
+    Scrubbing {
+        resume_on_release: bool,
+    },
+}
+
+impl PlayheadScrubState {
+    pub(crate) const fn is_scrubbing(self) -> bool {
+        matches!(self, Self::Scrubbing { .. })
+    }
+}
+
 /// View & interaction state owned by the editor instance.
 pub struct SoralusEditorUi {
     pub(crate) tool: EditTool,
@@ -175,6 +191,10 @@ pub struct SoralusEditorUi {
     pub(crate) context_blob: Option<(AudioModificationId, NoteBlobId)>,
     /// Active drag interaction state for smooth delta accumulation.
     pub(crate) drag_origin: Option<DragOrigin>,
+    /// Active playhead marker scrub state (pauses audio during drag, resumes on release).
+    pub(crate) playhead_scrub: PlayheadScrubState,
+    /// MIDI note currently pressed on the left piano keyboard gutter (if any).
+    pub(crate) pressed_piano_key: Option<i32>,
     /// Standalone BPM editor value.
     pub(crate) standalone_bpm: f64,
     /// Last async file-open error or status message.
@@ -193,6 +213,7 @@ pub struct SoralusEditorUi {
 pub(crate) struct DragOrigin {
     pub mod_id: AudioModificationId,
     pub blob_id: NoteBlobId,
+    pub detected_midi: f32,
     pub start_pitch_offset: f32,
     pub start_fine_cents: f32,
     pub start_formant_shift: f32,
@@ -231,6 +252,8 @@ impl SoralusEditorUi {
             selected: None,
             context_blob: None,
             drag_origin: None,
+            playhead_scrub: PlayheadScrubState::Idle,
+            pressed_piano_key: None,
             standalone_bpm: 120.0,
             status_banner: Arc::new(Mutex::new(None)),
             transfer_buf: TransferCaptureBuffer::default(),
@@ -270,7 +293,50 @@ impl SoralusEditorUi {
         }
     }
 
+    pub(crate) fn spawn_algorithm_change(
+        &mut self,
+        shared: Arc<SoralusSharedState>,
+        algorithm: AlgorithmMode,
+    ) {
+        if shared.is_loading() {
+            return;
+        }
+        self.selected = None;
+        let banner = Arc::clone(&self.status_banner);
+        std::thread::spawn(move || {
+            shared.set_algorithm_mode(algorithm);
+            if let Ok(mut b) = banner.lock() {
+                *b = Some(format!("Re-analyzed in {} mode", algorithm.short_label()));
+            }
+        });
+    }
+
+    fn spawn_input_type_change(
+        &mut self,
+        shared: Arc<SoralusSharedState>,
+        input_type: VocalInputType,
+    ) {
+        if shared.is_loading() {
+            return;
+        }
+        self.selected = None;
+        let banner = Arc::clone(&self.status_banner);
+        std::thread::spawn(move || {
+            shared.set_input_type(input_type);
+            let (lo, hi) = input_type.frequency_range_hz();
+            if let Ok(mut b) = banner.lock() {
+                *b = Some(format!(
+                    "Input Type: {} ({lo:.0}–{hi:.0} Hz)",
+                    input_type.label()
+                ));
+            }
+        });
+    }
+
     fn spawn_file_open_dialog(&self, shared: Arc<SoralusSharedState>) {
+        if shared.is_loading() {
+            return;
+        }
         let banner = Arc::clone(&self.status_banner);
         let algorithm = shared.current_algorithm_mode();
         let input_type = shared.current_input_type();
@@ -394,6 +460,44 @@ impl SoralusEditorUi {
         }
     }
 
+    /// Claim plain keyboard shortcuts with `truce-egui` so they reach `egui` instead of
+    /// bubbling to the host; unclaimed keys (like `Space`) stay routed to `truce-standalone` / DAW.
+    fn claim_editor_keys(
+        &self,
+        ctx: &egui::Context,
+        shared: &SoralusSharedState,
+        ara_connected: bool,
+    ) {
+        truce_egui::claim_keys(
+            ctx,
+            &[
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Equals,
+                egui::Key::Plus,
+                egui::Key::Minus,
+                egui::Key::F,
+                egui::Key::Num0,
+            ],
+        );
+        if self.selected.is_some() {
+            truce_egui::claim_keys(
+                ctx,
+                &[
+                    egui::Key::M,
+                    egui::Key::S,
+                    egui::Key::Delete,
+                    egui::Key::Backspace,
+                ],
+            );
+        }
+        if !ara_connected && !shared.is_daw_playing() {
+            truce_egui::claim_keys(ctx, &[egui::Key::Enter]);
+        }
+    }
+
     fn handle_daw_shortcuts(
         &mut self,
         ui: &egui::Ui,
@@ -402,9 +506,12 @@ impl SoralusEditorUi {
         pitch_center: f32,
         global_formant: f32,
     ) {
+        self.claim_editor_keys(ui.ctx(), shared, ara_connected);
+
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
+        let mut needs_repaint = false;
         ui.input(|i| {
             if i.key_pressed(egui::Key::Num1) {
                 self.tool = EditTool::Pitch;
@@ -448,11 +555,18 @@ impl SoralusEditorUi {
                 }
             }
 
-            if !ara_connected && !shared.is_daw_playing() && i.key_pressed(egui::Key::Space) {
-                if shared.is_standalone_playing() {
-                    shared.send_audio_command(AudioCommand::StandaloneStop);
-                } else {
-                    shared.send_audio_command(AudioCommand::StandalonePlay);
+            if !ara_connected && !shared.is_daw_playing() {
+                if i.key_pressed(egui::Key::Space) {
+                    if shared.is_standalone_playing() {
+                        shared.send_audio_command(AudioCommand::StandaloneStop);
+                    } else {
+                        shared.send_audio_command(AudioCommand::StandalonePlay);
+                    }
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    shared.seek_playhead(0);
+                    self.scroll_seconds = 0.0;
+                    needs_repaint = true;
                 }
             }
 
@@ -476,6 +590,9 @@ impl SoralusEditorUi {
                 self.fit_timeline_to_view(shared, w);
             }
         });
+        if needs_repaint {
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -526,12 +643,79 @@ fn draw_brand_icon(ui: &mut egui::Ui, size: f32) {
     );
 }
 
+/// Paint a centered floating studio progress bar card over `area` while decoding/analyzing audio.
+fn draw_loading_overlay(ui: &egui::Ui, area: egui::Rect, progress: &LoadingProgress) {
+    let painter = ui.painter_at(area);
+    painter.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(18, 22, 30, 120));
+
+    let card_w = 340.0_f32.min((area.width() - 32.0).max(200.0));
+    let card_h = 84.0;
+    let card_rect = egui::Rect::from_center_size(area.center(), Vec2::new(card_w, card_h));
+
+    painter.rect(
+        card_rect,
+        egui::CornerRadius::same(8),
+        Color32::from_rgb(24, 28, 38),
+        Stroke::new(1.2, Color32::from_rgb(66, 76, 98)),
+        egui::StrokeKind::Inside,
+    );
+
+    let frac = progress.fraction.clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+    let pad_x = 16.0;
+    let header_y = card_rect.min.y + 22.0;
+
+    painter.text(
+        egui::pos2(card_rect.min.x + pad_x, header_y),
+        egui::Align2::LEFT_CENTER,
+        &progress.label,
+        egui::FontId::proportional(12.5),
+        Color32::from_rgb(236, 240, 248),
+    );
+    painter.text(
+        egui::pos2(card_rect.max.x - pad_x, header_y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{pct}%"),
+        egui::FontId::monospace(12.0),
+        Palette::ACCENT_CYAN,
+    );
+
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(card_rect.min.x + pad_x, card_rect.min.y + 44.0),
+        egui::pos2(card_rect.max.x - pad_x, card_rect.min.y + 60.0),
+    );
+    painter.rect(
+        bar_rect,
+        egui::CornerRadius::same(6),
+        Color32::from_rgb(38, 44, 58),
+        Stroke::new(1.0, Color32::from_rgb(58, 66, 84)),
+        egui::StrokeKind::Inside,
+    );
+
+    let fill_w = (bar_rect.width() * frac).clamp(0.0, bar_rect.width());
+    if fill_w > 1.0 {
+        let fill_rect =
+            egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+        painter.rect_filled(fill_rect, egui::CornerRadius::same(6), Palette::ACCENT_CYAN);
+    }
+}
+
 impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
     #[allow(clippy::too_many_lines)]
     fn ui(&mut self, ui: &mut egui::Ui, state: &PluginContext<P>) {
         let shared = Arc::clone(state.params().shared_state());
         shared.sync_render_plan_if_stale();
         self.poll_transfer_capture(ui, &shared);
+
+        // Safety guard: release scrub state if pointer left the window mid-drag.
+        if let PlayheadScrubState::Scrubbing { resume_on_release } = self.playhead_scrub
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            if resume_on_release {
+                shared.send_audio_command(AudioCommand::StandalonePlay);
+            }
+            self.playhead_scrub = PlayheadScrubState::Idle;
+        }
 
         let ara = shared.ara_status();
         let pitch_center = state
@@ -546,6 +730,11 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
         let current_algo = shared.current_algorithm_mode();
         let current_input = shared.current_input_type();
         let transfer_armed = shared.is_transfer_armed();
+        let loading_progress = shared.loading_progress();
+        let is_loading = loading_progress.is_some();
+        if is_loading {
+            ui.ctx().request_repaint();
+        }
 
         // --- Band 1: Top DAW Session, Transfer, Vocal Mode & Input Type Header Bar ---
         egui::Panel::top("soralus_header")
@@ -691,36 +880,45 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                             }
 
                             if ui
-                                .button(if compact_hdr { "Open" } else { "Open Vocal" })
+                                .add_enabled(
+                                    !is_loading,
+                                    egui::Button::new(if compact_hdr {
+                                        "Open"
+                                    } else {
+                                        "Open Vocal"
+                                    }),
+                                )
                                 .on_hover_text("Load WAV, FLAC, MP3, OGG, or AIFF vocal track")
                                 .clicked()
                             {
                                 self.spawn_file_open_dialog(Arc::clone(&shared));
                             }
 
-                            ui.menu_button("Demo", |ui| {
-                                if ui
-                                    .button("Lead Vocal (Melodic)")
-                                    .on_hover_text(
-                                        "5-note sung vocal phrase (C4–C5) with vowel formants & breath",
-                                    )
-                                    .clicked()
-                                {
-                                    shared.load_demo_melody();
-                                    self.selected = None;
-                                    ui.close();
-                                }
-                                if ui
-                                    .button("Vocal Harmony (DNA)")
-                                    .on_hover_text(
-                                        "3-part vocal harmony trio (C3–G3–E4) with overlapping vocal overtones",
-                                    )
-                                    .clicked()
-                                {
-                                    shared.load_demo_vocal_harmony();
-                                    self.selected = None;
-                                    ui.close();
-                                }
+                            ui.add_enabled_ui(!is_loading, |ui| {
+                                ui.menu_button("Demo", |ui| {
+                                    if ui
+                                        .button("Lead Vocal (Melodic)")
+                                        .on_hover_text(
+                                            "5-note sung vocal phrase (C4–C5) with vowel formants & breath",
+                                        )
+                                        .clicked()
+                                    {
+                                        shared.load_demo_melody();
+                                        self.selected = None;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("Vocal Harmony (DNA)")
+                                        .on_hover_text(
+                                            "3-part vocal harmony trio (C3–G3–E4) with overlapping vocal overtones",
+                                        )
+                                        .clicked()
+                                    {
+                                        shared.load_demo_vocal_harmony();
+                                        self.selected = None;
+                                        ui.close();
+                                    }
+                                });
                             });
 
                             let playing = shared.is_standalone_playing();
@@ -746,14 +944,10 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                             if !compact_hdr
                                 && ui.checkbox(&mut self.loop_enabled, "Loop").changed()
                             {
-                                let end = shared.read_document(|d| {
-                                    (d.total_duration_seconds() * shared.sample_rate()).round()
-                                        as i64
-                                });
                                 shared.send_audio_command(AudioCommand::StandaloneSetLoop {
                                     enabled: self.loop_enabled,
                                     start_samples: 0,
-                                    end_samples: end,
+                                    end_samples: 0,
                                 });
                             }
 
@@ -841,13 +1035,8 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                     "Lead Vocal: harmonic + sibilance/breath separation & vocal formant modeling",
                                 );
                         }
-                        if next_algo != current_algo {
-                            shared.set_algorithm_mode(next_algo);
-                            self.selected = None;
-                            self.set_banner(format!(
-                                "Re-analyzed in {} mode",
-                                next_algo.short_label()
-                            ));
+                        if next_algo != current_algo && !is_loading {
+                            self.spawn_algorithm_change(Arc::clone(&shared), next_algo);
                         }
 
                         // Vocal Input Type selector (Voice / Alto-Tenor / Soprano / Low Male)
@@ -879,14 +1068,8 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                 "Input Type: sets the vocal pitch-detector range to prevent octave glitches & room rumble",
                             );
                         }
-                        if next_input != current_input {
-                            shared.set_input_type(next_input);
-                            self.selected = None;
-                            let (lo, hi) = next_input.frequency_range_hz();
-                            self.set_banner(format!(
-                                "Input Type: {} ({lo:.0}–{hi:.0} Hz)",
-                                next_input.label()
-                            ));
+                        if next_input != current_input && !is_loading {
+                            self.spawn_input_type_change(Arc::clone(&shared), next_input);
                         }
                     },
                 );
@@ -1130,10 +1313,15 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Palette::BG_DARK))
             .show(ui, |ui| {
+                let workspace_rect = ui.max_rect();
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ruler::draw_tempo_ruler(self, ui, &shared);
                 piano_roll::draw_piano_roll(self, ui, &shared, pitch_center, global_formant);
                 ruler::draw_timeframe_overview(self, ui, &shared);
+
+                if let Some(progress) = loading_progress.as_ref() {
+                    draw_loading_overlay(ui, workspace_rect, progress);
+                }
             });
     }
 }
@@ -1409,6 +1597,14 @@ mod tests {
             });
             run_headless_frame(&mut editor, &params, size);
             assert_no_overlap_or_clipping(&editor, &format!("{tag}-ara-selected"));
+
+            // 5. Active loading / analysis progress bar overlay
+            params
+                .shared
+                .set_loading_progress("Analyzing my voice.wav…", 0.62);
+            run_headless_frame(&mut editor, &params, size);
+            assert_no_overlap_or_clipping(&editor, &format!("{tag}-loading"));
+            params.shared.clear_loading_progress();
         }
     }
 
@@ -1463,5 +1659,45 @@ mod tests {
                 "major timeframe labels too tight at {pps} px/s: step={major}s"
             );
         }
+    }
+
+    #[test]
+    fn enter_key_returns_playhead_and_scroll_to_beginning() {
+        let params = Arc::new(TestUiParams::new());
+        params.shared.load_demo_melody();
+        params.shared.seek_playhead(48_000);
+        // Drain the seek command from setup so we can assert Enter enqueues Seek(0).
+        while params.shared.pop_audio_command().is_some() {}
+
+        let mut editor = SoralusEditorUi::new();
+        editor.scroll_seconds = 4.25;
+
+        let ctx = make_styled_context();
+        let plugin_ctx = PluginContext::new(Arc::new(DummyBridge), Arc::clone(&params));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1180.0, 700.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            editor.ui(ui, &plugin_ctx);
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(params.shared.playhead_samples(), 0);
+        assert!(editor.scroll_seconds.abs() < 1e-6);
+        assert!(matches!(
+            params.shared.pop_audio_command(),
+            Some(AudioCommand::StandaloneSeek(0))
+        ));
     }
 }
