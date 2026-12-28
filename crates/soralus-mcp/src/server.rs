@@ -7,7 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use soralus_core::{
     AlgorithmMode, AudioCommand, AudioModificationId, BlobKind, NoteBlobEdit, NoteBlobId,
-    PitchCorrectionSettings, RenderEngine, SoralusSharedState, VocalInputType, midi_to_note_name,
+    PitchCorrectionSettings, RenderEngine, SeparationKind, SoralusSharedState, VocalInputType,
+    midi_to_note_name,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -104,6 +105,105 @@ impl From<VocalInputType> for McpVocalInputType {
             VocalInputType::LowMale => Self::LowMale,
         }
     }
+}
+
+/// Separation boundary type exposed over MCP JSON schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSeparationKind {
+    Soft,
+    #[default]
+    Hard,
+}
+
+impl From<McpSeparationKind> for SeparationKind {
+    fn from(value: McpSeparationKind) -> Self {
+        match value {
+            McpSeparationKind::Soft => Self::Soft,
+            McpSeparationKind::Hard => Self::Hard,
+        }
+    }
+}
+
+impl From<SeparationKind> for McpSeparationKind {
+    fn from(value: SeparationKind) -> Self {
+        match value {
+            SeparationKind::Soft => Self::Soft,
+            SeparationKind::Hard => Self::Hard,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListSeparationsParams {
+    /// Optional modification ID filter. Omit to list separations across all modifications.
+    pub modification_id: Option<AudioModificationId>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SeparateNoteParams {
+    /// Audio modification ID owning the target note(s).
+    pub modification_id: AudioModificationId,
+    /// One or more note blob IDs to separate (overlapping selected notes split at the same timestamp).
+    pub blob_ids: Vec<NoteBlobId>,
+    /// Optional split timestamp in seconds (relative to audio source start). Omit to separate automatically.
+    pub split_seconds: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SeparateNotesAsTrillsParams {
+    /// Audio modification ID owning the target note(s).
+    pub modification_id: AudioModificationId,
+    /// Optional list of specific blob IDs to separate as trills. Omit to process all melodic blobs.
+    pub blob_ids: Option<Vec<NoteBlobId>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveNoteSeparationParams {
+    /// Audio modification ID owning the separation.
+    pub modification_id: AudioModificationId,
+    /// Preceding note blob ID.
+    pub left_blob_id: NoteBlobId,
+    /// Following note blob ID.
+    pub right_blob_id: NoteBlobId,
+    /// New horizontal boundary timestamp in seconds (relative to audio source start).
+    pub target_seconds: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergeNotesParams {
+    /// Audio modification ID owning the note.
+    pub modification_id: AudioModificationId,
+    /// Single note blob ID to merge with the note that immediately follows it.
+    pub blob_id: NoteBlobId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetSeparationTypeParams {
+    /// Audio modification ID owning the separation.
+    pub modification_id: AudioModificationId,
+    /// Preceding note blob ID.
+    pub left_blob_id: NoteBlobId,
+    /// Following note blob ID.
+    pub right_blob_id: NoteBlobId,
+    /// Desired separation type (`soft` or `hard`).
+    pub kind: McpSeparationKind,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct NoteSeparationSummary {
+    pub modification_id: AudioModificationId,
+    pub left_blob_id: NoteBlobId,
+    pub right_blob_id: NoteBlobId,
+    pub kind: McpSeparationKind,
+    pub can_be_soft: bool,
+    pub boundary_seconds: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct NoteSeparationListOutput {
+    pub count: usize,
+    pub separations: Vec<NoteSeparationSummary>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -587,6 +687,7 @@ impl SoralusMcpServer {
                             fine_cents,
                             formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: blob.time_offset_samples,
+                            end_offset_samples: blob.end_offset_samples,
                             gain_db: blob.gain_db,
                             muted: blob.muted,
                         },
@@ -641,6 +742,7 @@ impl SoralusMcpServer {
                             fine_cents: blob.fine_cents,
                             formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: blob.time_offset_samples,
+                            end_offset_samples: blob.end_offset_samples,
                             gain_db: blob.gain_db,
                             muted: blob.muted,
                         },
@@ -697,6 +799,7 @@ impl SoralusMcpServer {
                     let target_samples =
                         tempo_map.beats_to_samples(target_beats, sr).round() as i64;
                     let offset = target_samples - blob.start_sample as i64;
+                    let delta = offset - blob.time_offset_samples;
                     m.edits.insert(
                         blob.id,
                         NoteBlobEdit {
@@ -705,6 +808,7 @@ impl SoralusMcpServer {
                             fine_cents: blob.fine_cents,
                             formant_shift_semitones: blob.formant_shift_semitones,
                             time_offset_samples: offset,
+                            end_offset_samples: blob.end_offset_samples + delta,
                             gain_db: blob.gain_db,
                             muted: blob.muted,
                         },
@@ -721,6 +825,233 @@ impl SoralusMcpServer {
                 pull * 100.0
             ),
             modified_count: count,
+        }))
+    }
+
+    #[tool(
+        name = "list_note_separations",
+        description = "List all soft and hard note separations between consecutive note blobs along with boundary timestamps and soft-convertibility."
+    )]
+    pub fn list_note_separations(
+        &self,
+        Parameters(ListSeparationsParams { modification_id }): Parameters<ListSeparationsParams>,
+    ) -> Json<NoteSeparationListOutput> {
+        let separations = self.shared.read_document(|doc| {
+            let mut out = Vec::new();
+            for (&mod_id, m) in &doc.modifications {
+                if let Some(filter) = modification_id
+                    && filter != mod_id
+                {
+                    continue;
+                }
+                let Some(src) = doc.sources.get(&m.source_id) else {
+                    continue;
+                };
+                let sr = src.sample_rate.max(1.0);
+                for sep in &src.separations {
+                    let boundary_samples = src
+                        .detected_blobs
+                        .iter()
+                        .find(|b| b.id == sep.left_blob_id)
+                        .map_or(0, soralus_core::NoteBlob::logical_end_sample);
+                    out.push(NoteSeparationSummary {
+                        modification_id: mod_id,
+                        left_blob_id: sep.left_blob_id,
+                        right_blob_id: sep.right_blob_id,
+                        kind: sep.kind.into(),
+                        can_be_soft: sep.can_be_soft,
+                        boundary_seconds: boundary_samples as f64 / sr,
+                    });
+                }
+            }
+            out
+        });
+        Json(NoteSeparationListOutput {
+            count: separations.len(),
+            separations,
+        })
+    }
+
+    #[tool(
+        name = "separate_note",
+        description = "Split one or more note blobs at split_seconds (or automatically at an optimal musical point when split_seconds is omitted), recalculating each new note's pitch center."
+    )]
+    pub fn separate_note(
+        &self,
+        Parameters(SeparateNoteParams {
+            modification_id,
+            blob_ids,
+            split_seconds,
+        }): Parameters<SeparateNoteParams>,
+    ) -> Result<Json<OperationSummary>, McpError> {
+        if blob_ids.is_empty() {
+            return Err(McpError::invalid_params(
+                "blob_ids must contain at least one note blob ID".to_string(),
+                None,
+            ));
+        }
+        let pairs = if let Some(sec) = split_seconds {
+            if !sec.is_finite() || sec < 0.0 {
+                return Err(McpError::invalid_params(
+                    "split_seconds must be a non-negative finite number".to_string(),
+                    None,
+                ));
+            }
+            let sr = self
+                .shared
+                .read_document(|doc| {
+                    doc.modifications
+                        .get(&modification_id)
+                        .and_then(|m| doc.sources.get(&m.source_id))
+                        .map(|s| s.sample_rate.max(1.0))
+                })
+                .ok_or_else(|| {
+                    McpError::invalid_params("unknown modification_id".to_string(), None)
+                })?;
+            let split_sample = (sec * sr).round() as usize;
+            self.shared
+                .split_notes_at_sample(modification_id, &blob_ids, split_sample)
+        } else {
+            self.shared.auto_separate_notes(modification_id, &blob_ids)
+        };
+
+        if pairs.is_empty() {
+            return Err(McpError::invalid_params(
+                "unable to separate specified note(s) at that position".to_string(),
+                None,
+            ));
+        }
+        Ok(Json(OperationSummary {
+            message: format!("Separated {} note(s)", pairs.len()),
+            modified_count: pairs.len(),
+        }))
+    }
+
+    #[tool(
+        name = "separate_notes_as_trills",
+        description = "Slice one or more melodic notes along pronounced pitch-curve slopes into hill and valley segments (Melodic algorithm only)."
+    )]
+    pub fn separate_notes_as_trills(
+        &self,
+        Parameters(SeparateNotesAsTrillsParams {
+            modification_id,
+            blob_ids,
+        }): Parameters<SeparateNotesAsTrillsParams>,
+    ) -> Result<Json<OperationSummary>, McpError> {
+        let ids = if let Some(list) = blob_ids {
+            list
+        } else {
+            self.shared.read_document(|doc| {
+                doc.modifications
+                    .get(&modification_id)
+                    .and_then(|m| doc.sources.get(&m.source_id))
+                    .map(|s| s.detected_blobs.iter().map(|b| b.id).collect())
+                    .unwrap_or_default()
+            })
+        };
+        let created = self
+            .shared
+            .separate_notes_as_trills(modification_id, &ids)
+            .map_err(|msg| McpError::invalid_params(msg.to_string(), None))?;
+        Ok(Json(OperationSummary {
+            message: format!("Created {} trill note segment(s)", created.len()),
+            modified_count: created.len(),
+        }))
+    }
+
+    #[tool(
+        name = "move_note_separation",
+        description = "Move an existing note separation boundary horizontally to target_seconds, recalculating both notes' pitch centers."
+    )]
+    pub fn move_note_separation(
+        &self,
+        Parameters(MoveNoteSeparationParams {
+            modification_id,
+            left_blob_id,
+            right_blob_id,
+            target_seconds,
+        }): Parameters<MoveNoteSeparationParams>,
+    ) -> Result<Json<OperationSummary>, McpError> {
+        if !target_seconds.is_finite() || target_seconds < 0.0 {
+            return Err(McpError::invalid_params(
+                "target_seconds must be a non-negative finite number".to_string(),
+                None,
+            ));
+        }
+        let sr = self
+            .shared
+            .read_document(|doc| {
+                doc.modifications
+                    .get(&modification_id)
+                    .and_then(|m| doc.sources.get(&m.source_id))
+                    .map(|s| s.sample_rate.max(1.0))
+            })
+            .ok_or_else(|| McpError::invalid_params("unknown modification_id".to_string(), None))?;
+        let target_sample = (target_seconds * sr).round() as usize;
+        let moved = self.shared.move_separations(
+            modification_id,
+            &[(left_blob_id, right_blob_id, target_sample)],
+        );
+        if moved == 0 {
+            return Err(McpError::invalid_params(
+                "unable to move specified note separation".to_string(),
+                None,
+            ));
+        }
+        Ok(Json(OperationSummary {
+            message: format!(
+                "Moved separation ({left_blob_id}, {right_blob_id}) to {target_seconds:.3}s"
+            ),
+            modified_count: moved,
+        }))
+    }
+
+    #[tool(
+        name = "merge_notes",
+        description = "Merge a single note blob with the note that immediately follows it by removing the separation at its end."
+    )]
+    pub fn merge_notes(
+        &self,
+        Parameters(MergeNotesParams {
+            modification_id,
+            blob_id,
+        }): Parameters<MergeNotesParams>,
+    ) -> Result<Json<OperationSummary>, McpError> {
+        let merged = self
+            .shared
+            .merge_note_with_next(modification_id, blob_id)
+            .ok_or_else(|| {
+                McpError::invalid_params(
+                    "no following note available to merge with specified blob_id".to_string(),
+                    None,
+                )
+            })?;
+        Ok(Json(OperationSummary {
+            message: format!("Merged note {merged} with following note"),
+            modified_count: 1,
+        }))
+    }
+
+    #[tool(
+        name = "set_separation_type",
+        description = "Switch a note separation between soft (linked phrasing & pitch/formant/amplitude transitions) and hard (independent notes)."
+    )]
+    pub fn set_separation_type(
+        &self,
+        Parameters(SetSeparationTypeParams {
+            modification_id,
+            left_blob_id,
+            right_blob_id,
+            kind,
+        }): Parameters<SetSeparationTypeParams>,
+    ) -> Result<Json<OperationSummary>, McpError> {
+        let updated = self
+            .shared
+            .set_separation_kind(modification_id, left_blob_id, right_blob_id, kind.into())
+            .map_err(|msg| McpError::invalid_params(msg.to_string(), None))?;
+        Ok(Json(OperationSummary {
+            message: format!("Set separation ({left_blob_id}, {right_blob_id}) to {updated:?}"),
+            modified_count: 1,
         }))
     }
 
@@ -908,7 +1239,13 @@ mod tests {
             "load_demo_melody",
             "load_demo_vocal_harmony",
             "list_note_blobs",
+            "list_note_separations",
             "edit_note_blob",
+            "separate_note",
+            "separate_notes_as_trills",
+            "move_note_separation",
+            "merge_notes",
+            "set_separation_type",
             "auto_tune_to_scale",
             "transpose_notes",
             "quantize_timing",
@@ -1202,5 +1539,106 @@ mod tests {
             }))
             .0;
         assert_eq!(switched.algorithm, McpAlgorithmMode::Percussive);
+    }
+
+    #[test]
+    fn mcp_note_separation_split_move_toggle_type_trills_and_merge_workflow() {
+        let server = SoralusMcpServer::standalone();
+        server.load_demo_melody();
+        let initial = server
+            .list_note_blobs(Parameters(ListNoteBlobsParams {
+                modification_id: None,
+            }))
+            .0;
+        let mod_id = initial.blobs[0].modification_id;
+        let first_id = initial.blobs[0].blob_id;
+
+        // 1. Automatic Separate Note splits the first note into two with a Soft separation.
+        let sep_res = server
+            .separate_note(Parameters(SeparateNoteParams {
+                modification_id: mod_id,
+                blob_ids: vec![first_id],
+                split_seconds: None,
+            }))
+            .expect("auto separate note")
+            .0;
+        assert_eq!(sep_res.modified_count, 1);
+
+        let seps = server
+            .list_note_separations(Parameters(ListSeparationsParams {
+                modification_id: Some(mod_id),
+            }))
+            .0;
+        assert_eq!(seps.count, 1);
+        assert_eq!(seps.separations[0].kind, McpSeparationKind::Soft);
+        let left_id = seps.separations[0].left_blob_id;
+        let right_id = seps.separations[0].right_blob_id;
+        let orig_boundary = seps.separations[0].boundary_seconds;
+
+        // 2. Move separation horizontally.
+        server
+            .move_note_separation(Parameters(MoveNoteSeparationParams {
+                modification_id: mod_id,
+                left_blob_id: left_id,
+                right_blob_id: right_id,
+                target_seconds: orig_boundary + 0.04,
+            }))
+            .expect("move separation");
+        let moved_seps = server
+            .list_note_separations(Parameters(ListSeparationsParams {
+                modification_id: Some(mod_id),
+            }))
+            .0;
+        assert!(moved_seps.separations[0].boundary_seconds > orig_boundary + 0.02);
+
+        // 3. Toggle separation type Soft -> Hard -> Soft.
+        server
+            .set_separation_type(Parameters(SetSeparationTypeParams {
+                modification_id: mod_id,
+                left_blob_id: left_id,
+                right_blob_id: right_id,
+                kind: McpSeparationKind::Hard,
+            }))
+            .expect("set hard");
+        server
+            .set_separation_type(Parameters(SetSeparationTypeParams {
+                modification_id: mod_id,
+                left_blob_id: left_id,
+                right_blob_id: right_id,
+                kind: McpSeparationKind::Soft,
+            }))
+            .expect("set back to soft");
+
+        // 4. Merge notes back to original count.
+        server
+            .merge_notes(Parameters(MergeNotesParams {
+                modification_id: mod_id,
+                blob_id: left_id,
+            }))
+            .expect("merge notes");
+        let after_merge = server
+            .list_note_blobs(Parameters(ListNoteBlobsParams {
+                modification_id: Some(mod_id),
+            }))
+            .0;
+        assert_eq!(after_merge.count, initial.count);
+
+        // 5. Separate Notes as Trills rejects non-Melodic modes.
+        server.load_demo_vocal_harmony();
+        let dna_mod = server
+            .list_note_blobs(Parameters(ListNoteBlobsParams {
+                modification_id: None,
+            }))
+            .0
+            .blobs[0]
+            .modification_id;
+        assert!(
+            server
+                .separate_notes_as_trills(Parameters(SeparateNotesAsTrillsParams {
+                    modification_id: dna_mod,
+                    blob_ids: None,
+                }))
+                .is_err()
+        );
     }
 }

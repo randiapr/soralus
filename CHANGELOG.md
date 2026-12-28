@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- **Note Separation Tools & Separation Type Sub-Tool (`soralus-core`, `soralus-ui`)**
+  - Added the **Note Separation Tool** (`F6` / `5`) to insert separations on double-click (recalculating each new note's musical pitch center), drag separations horizontally with lossless COLA harmonic partitioning, and remove/merge separations on double-click.
+  - Added the **Separation Type Tool** (`F6` pressed twice in quick succession or toolbar `▾` menu) to toggle consecutive note boundaries between **Soft** (thin vertical line + continuous pitch-curve bridge) and **Hard** (bracket indicators, independent notes), enforcing original-hard lock rules and the Percussive algorithm exception.
+  - Added multi-note selection (`Shift`/`Cmd`/`Ctrl`+click, marquee box-select, `Cmd`/`Ctrl`+`A`) with synchronized multi-note separation moves/removals, simultaneous splitting across overlapping Polyphonic DNA notes, and a multi-selection inspector bar.
+  - Added Note Editor context menu commands: **Separate Note** (automatic optimal interior split), **Separate Notes as Trills** (pitch-curve slope slicing into hill & valley notes, enabled exclusively in `Melodic` mode), and **Merge Notes** (single-note merge with the following note, disabled when multiple notes are selected).
+  - Added Soft-linked end-edge timing stretching in the Timing tool (`adjust_note_end_timing`) and real-time raised-cosine pitch, formant, and gain transitions across soft separations in `RenderEngine`.
+  - Extended archive persistence (`PersistedEdits` v3, backward-compatible with v1/v2) to retain note separation states.
+- **Preferences → Shortcuts & About Modals (`soralus-ui`)**
+  - Added a **Preferences → Shortcuts** modal (`Prefs` header button and context menu) with studio defaults, interactive key-capture rebinding for Editing Tools, Note Separation Tools, and Note Separation Commands, and one-click Reset Defaults.
+  - Added an **About Soralus** modal dialog displaying version, vendor, supported plugin formats, ARA 2.3 connection state, license, and repository link.
+- **MCP Server Note Separation Parity (`soralus-mcp`)**
+  - Added 6 new MCP tools: `list_note_separations`, `separate_note`, `separate_notes_as_trills`, `move_note_separation`, `merge_notes`, and `set_separation_type`.
+
+### Fixed
+
+- **Soft-Boundary Mid-Note Phase-Discontinuity Clicks (`soralus-core`)**
+  - Made `identity_harmonic` in `RenderEngine` a whole-blob invariant (`blob_has_soft_neighbor_delta`) and aligned `apply_soft_transitions` with `HarmonicTrack`'s 50% COLA crossfade midpoint (`window_size / 2`), eliminating single-sample phase-jump clicks when an unedited note borders edited soft-separated neighbors.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
@@ -84,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`soralus-mcp`**
   - Model Context Protocol (MCP) stdio server (`rmcp`) exposing audio loading/analysis, note-blob listing and editing, scale auto-tune, transposition, tempo-grid timing quantization, JSON edit import/export, and offline 32-bit float WAV rendering.
 
+[0.4.0]: https://github.com/randiapr/soralus/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/randiapr/soralus/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/randiapr/soralus/releases/tag/v0.2.0
 [0.1.0]: https://github.com/randiapr/soralus/releases/tag/v0.1.0

@@ -44,6 +44,7 @@ pub fn analyze_polyphonic_dna(
         on_progress(1.0);
         return AnalysisResult {
             blobs: Vec::new(),
+            separations: Vec::new(),
             residual: source.channels.as_ref().clone(),
             sibilance_regions: Vec::new(),
         };
@@ -275,6 +276,7 @@ pub fn analyze_polyphonic_dna(
             fine_cents: 0.0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: (voice.rms_peak * 2.5).clamp(0.18, 1.0),
@@ -301,6 +303,7 @@ pub fn analyze_polyphonic_dna(
 
     AnalysisResult {
         blobs,
+        separations: Vec::new(),
         residual,
         sibilance_regions,
     }

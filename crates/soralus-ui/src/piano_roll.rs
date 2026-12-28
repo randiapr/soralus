@@ -1,10 +1,14 @@
 use crate::ruler::{KEYBOARD_W, TIMEFRAME_BAR_H, choose_time_step, format_timecode};
-use crate::{DragOrigin, Palette, PlayheadScrubState, SoralusEditorUi, TimeframeMode};
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use crate::{
+    DragOrigin, Palette, PlayheadScrubState, SeparationDragState, SoralusEditorUi, TimeframeMode,
+};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use soralus_core::{
     AlgorithmMode, AudioCommand, AudioModificationId, AudioSourceData, BlobKind, EditTool,
-    NoteBlob, NoteBlobEdit, SibilanceSpan, SoralusSharedState, TempoMap, midi_to_note_name,
+    NoteBlob, NoteBlobEdit, NoteBlobId, NoteSeparation, SeparationKind, SibilanceSpan,
+    SoralusSharedState, TempoMap, midi_to_note_name,
 };
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -18,6 +22,16 @@ struct RenderableRegion {
     peaks: Arc<Vec<(f32, f32)>>,
     sibilance_regions: Vec<SibilanceSpan>,
     blobs: Vec<NoteBlob>,
+    separations: Vec<NoteSeparation>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HitSeparation {
+    mod_id: AudioModificationId,
+    separation: NoteSeparation,
+    sample_rate: f64,
+    boundary_sample: usize,
+    screen_x: f32,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -144,6 +158,7 @@ pub(crate) fn draw_piano_roll(
                 peaks: Arc::clone(&src.peak_cache),
                 sibilance_regions: src.sibilance_regions.clone(),
                 blobs: doc.effective_blobs_for_modification(m.id),
+                separations: src.separations.clone(),
             });
         }
         (doc.tempo_map.clone(), doc.total_duration_seconds(), out)
@@ -167,7 +182,8 @@ pub(crate) fn draw_piano_roll(
 
     // Draw background waveforms, sibilance/unpitched regions & interactive note blobs.
     // For overlapping polyphonic DNA blobs, pick the blob whose vertical center is closest to pointer.
-    let mut hit_blob: Option<(AudioModificationId, NoteBlob, f64, f32)> = None;
+    let mut hit_blob: Option<(AudioModificationId, NoteBlob, f64, f32, Rect)> = None;
+    let mut hit_sep: Option<(HitSeparation, f32)> = None;
     let pointer_pos = response
         .interact_pointer_pos()
         .or_else(|| ui.input(|i| i.pointer.hover_pos()));
@@ -176,8 +192,10 @@ pub(crate) fn draw_piano_roll(
         draw_sibilance_regions(editor, &canvas_painter, canvas_rect, reg);
         draw_region_waveform(editor, &canvas_painter, canvas_rect, reg);
 
+        let mut blob_rects: BTreeMap<NoteBlobId, (&NoteBlob, Rect)> = BTreeMap::new();
         for blob in &reg.blobs {
             let blob_rect = blob_screen_rect(editor, canvas_rect, reg, blob);
+            blob_rects.insert(blob.id, (blob, blob_rect));
             if blob_rect.max.x < canvas_rect.min.x || blob_rect.min.x > canvas_rect.max.x {
                 continue;
             }
@@ -187,10 +205,10 @@ pub(crate) fn draw_piano_roll(
                 let dist_y = (p.y - blob_rect.center().y).abs();
                 let better = hit_blob.as_ref().is_none_or(|prev| dist_y < prev.3);
                 if better {
-                    hit_blob = Some((reg.mod_id, blob.clone(), reg.sample_rate, dist_y));
+                    hit_blob = Some((reg.mod_id, blob.clone(), reg.sample_rate, dist_y, blob_rect));
                 }
             }
-            let is_selected = editor.selected == Some((reg.mod_id, blob.id));
+            let is_selected = editor.is_selected(reg.mod_id, blob.id);
             draw_note_blob(
                 editor,
                 &canvas_painter,
@@ -201,17 +219,194 @@ pub(crate) fn draw_piano_roll(
                 is_selected,
             );
         }
+
+        // Draw soft/hard separation indicators & hit-test boundaries.
+        draw_and_hittest_separations(
+            editor,
+            &canvas_painter,
+            canvas_rect,
+            reg,
+            &blob_rects,
+            pointer_pos,
+            &mut hit_sep,
+        );
     }
 
-    if response.secondary_clicked() {
-        editor.context_blob = hit_blob.as_ref().map(|(m, b, _, _)| (*m, b.id));
-        if let Some(sel) = editor.context_blob {
-            editor.selected = Some(sel);
+    let hit_sep_clean = hit_sep.map(|(h, _)| h);
+
+    // Visual cursor & split preview guide when hovering with separation or timing tools.
+    if response.hovered()
+        && let Some(p) = pointer_pos
+        && canvas_rect.contains(p)
+    {
+        match editor.tool {
+            EditTool::NoteSeparation => {
+                if hit_sep_clean.is_some() || editor.sep_drag.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                } else if let Some((mod_id, ref blob, _, _, blob_rect)) = hit_blob {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                    // Draw vertical cut hairline across hovered blob (and any overlapping selected blobs).
+                    let cut_x = p.x.clamp(blob_rect.min.x + 3.0, blob_rect.max.x - 3.0);
+                    let mut y_min = blob_rect.min.y - 3.0;
+                    let mut y_max = blob_rect.max.y + 3.0;
+                    if editor.is_selected(mod_id, blob.id)
+                        && let Some(reg) = regions.iter().find(|r| r.mod_id == mod_id)
+                    {
+                        for other in &reg.blobs {
+                            if editor.is_selected(mod_id, other.id) {
+                                let r = blob_screen_rect(editor, canvas_rect, reg, other);
+                                if cut_x >= r.min.x + 2.0 && cut_x <= r.max.x - 2.0 {
+                                    y_min = y_min.min(r.min.y - 3.0);
+                                    y_max = y_max.max(r.max.y + 3.0);
+                                }
+                            }
+                        }
+                    }
+                    canvas_painter.line_segment(
+                        [Pos2::new(cut_x, y_min), Pos2::new(cut_x, y_max)],
+                        Stroke::new(1.3, Palette::ACCENT_CYAN),
+                    );
+                }
+            }
+            EditTool::SeparationType => {
+                if let Some(hs) = hit_sep_clean {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    let tip = match (hs.separation.kind, hs.separation.can_be_soft) {
+                        (SeparationKind::Soft, _) => "Soft (double-click → Hard)",
+                        (SeparationKind::Hard, true) => "Hard (double-click → Soft)",
+                        (SeparationKind::Hard, false) => "Hard (locked)",
+                    };
+                    let tip_rect = Rect::from_min_size(
+                        Pos2::new(
+                            (hs.screen_x + 8.0).min(canvas_rect.max.x - 160.0),
+                            (p.y - 24.0).max(canvas_rect.min.y + 4.0),
+                        ),
+                        Vec2::new(152.0, 18.0),
+                    );
+                    canvas_painter.rect_filled(
+                        tip_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(16, 20, 30, 225),
+                    );
+                    canvas_painter.text(
+                        tip_rect.center(),
+                        Align2::CENTER_CENTER,
+                        tip,
+                        FontId::monospace(9.5),
+                        Color32::from_rgb(220, 232, 248),
+                    );
+                }
+            }
+            EditTool::Timing => {
+                if let Some((_, _, _, _, blob_rect)) = hit_blob
+                    && (p.x - blob_rect.max.x).abs() <= 5.0
+                {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+            }
+            _ => {}
         }
     }
 
-    // Right-click DAW context menu (familiar across Logic Pro, Pro Tools, Cubase, FL Studio)
+    if response.secondary_clicked() {
+        editor.context_blob = hit_blob.as_ref().map(|(m, b, _, _, _)| (*m, b.id));
+        if let Some(sel) = editor.context_blob
+            && !editor.is_selected(sel.0, sel.1)
+        {
+            editor.select_single(sel);
+        }
+    }
+
+    // Right-click DAW context menu (Note Editor + Note Separation Tool commands)
+    let active_algo = shared.current_algorithm_mode();
+    let sel_count = editor.selection_count();
+    let single_target = if sel_count == 1 {
+        editor.selected.or(editor.context_blob)
+    } else if sel_count == 0 {
+        editor.context_blob
+    } else {
+        None
+    };
+    let single_has_follower = single_target.is_some_and(|(mod_id, blob_id)| {
+        shared.read_document(|doc| {
+            let Some(src_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return false;
+            };
+            doc.sources.get(&src_id).is_some_and(|src| {
+                soralus_core::separation::find_following_blob_id(src, blob_id).is_some()
+            })
+        })
+    });
+
     response.context_menu(|ui| {
+        let is_sep_tool = matches!(
+            editor.tool,
+            EditTool::NoteSeparation | EditTool::SeparationType
+        );
+        let has_target = sel_count > 0 || editor.context_blob.is_some();
+
+        if is_sep_tool {
+            let sep_key = editor.shortcuts.binding_display(
+                crate::preferences::ShortcutAction::SeparateNote,
+            );
+            let trill_key = editor.shortcuts.binding_display(
+                crate::preferences::ShortcutAction::SeparateNotesAsTrills,
+            );
+            let merge_key = editor.shortcuts.binding_display(
+                crate::preferences::ShortcutAction::MergeNotes,
+            );
+            let sep_label = if sep_key == "Unassigned" {
+                "Separate Note".to_owned()
+            } else {
+                format!("Separate Note ({sep_key})")
+            };
+            let trill_label = if trill_key == "Unassigned" {
+                "Separate Notes as Trills".to_owned()
+            } else {
+                format!("Separate Notes as Trills ({trill_key})")
+            };
+            let merge_label = if merge_key == "Unassigned" {
+                "Merge Notes".to_owned()
+            } else {
+                format!("Merge Notes ({merge_key})")
+            };
+
+            if ui
+                .add_enabled(has_target, egui::Button::new(sep_label))
+                .clicked()
+            {
+                editor.execute_separate_note(shared, editor.context_blob);
+                ui.close();
+            }
+            // "Separate Notes as Trills" is ONLY available in Melodic algorithm mode (grayed out otherwise).
+            let trills_enabled = has_target && active_algo == AlgorithmMode::Melodic;
+            if ui
+                .add_enabled(trills_enabled, egui::Button::new(trill_label))
+                .on_disabled_hover_text(
+                    "Separate Notes as Trills is only available when the Melodic (Lead) algorithm is active",
+                )
+                .clicked()
+            {
+                editor.execute_separate_notes_as_trills(shared, editor.context_blob);
+                ui.close();
+            }
+            // "Merge Notes" merges a single note with the one that follows; grayed out if >1 note is selected.
+            let merge_enabled = sel_count <= 1 && single_has_follower;
+            if ui
+                .add_enabled(merge_enabled, egui::Button::new(merge_label))
+                .on_disabled_hover_text(if sel_count > 1 {
+                    "Select a single note to merge with the note that follows"
+                } else {
+                    "No following note available to merge"
+                })
+                .clicked()
+            {
+                editor.execute_merge_notes(shared, editor.context_blob);
+                ui.close();
+            }
+            ui.separator();
+        }
+
         if let Some((mod_id, blob_id)) = editor.context_blob
             && let Some(mut blob) = shared.read_document(|doc| {
                 doc.effective_blobs_for_modification(mod_id)
@@ -249,6 +444,33 @@ pub(crate) fn draw_piano_roll(
                 shared.upsert_blob_edit(mod_id, blob.to_edit());
                 ui.close();
             }
+            if !is_sep_tool {
+                ui.menu_button("Note Separation", |ui| {
+                    if ui
+                        .add_enabled(has_target, egui::Button::new("Separate Note"))
+                        .clicked()
+                    {
+                        editor.execute_separate_note(shared, editor.context_blob);
+                        ui.close();
+                    }
+                    let trills_enabled = has_target && active_algo == AlgorithmMode::Melodic;
+                    if ui
+                        .add_enabled(trills_enabled, egui::Button::new("Separate Notes as Trills"))
+                        .clicked()
+                    {
+                        editor.execute_separate_notes_as_trills(shared, editor.context_blob);
+                        ui.close();
+                    }
+                    let merge_enabled = sel_count <= 1 && single_has_follower;
+                    if ui
+                        .add_enabled(merge_enabled, egui::Button::new("Merge Notes"))
+                        .clicked()
+                    {
+                        editor.execute_merge_notes(shared, editor.context_blob);
+                        ui.close();
+                    }
+                });
+            }
             ui.separator();
         }
         ui.menu_button("Edit Tool", |ui| {
@@ -268,6 +490,21 @@ pub(crate) fn draw_piano_roll(
                 editor.tool = EditTool::Formant;
                 ui.close();
             }
+            ui.separator();
+            let sep_k = editor.shortcuts.binding_display(
+                crate::preferences::ShortcutAction::ToolNoteSeparation,
+            );
+            let typ_k = editor.shortcuts.binding_display(
+                crate::preferences::ShortcutAction::ToolSeparationType,
+            );
+            if ui.button(format!("{sep_k}  Note Separation")).clicked() {
+                editor.tool = EditTool::NoteSeparation;
+                ui.close();
+            }
+            if ui.button(format!("{typ_k}  Separation Type")).clicked() {
+                editor.tool = EditTool::SeparationType;
+                ui.close();
+            }
         });
         ui.menu_button("Vocal Mode", |ui| {
             for (mode, label) in [
@@ -281,10 +518,18 @@ pub(crate) fn draw_piano_roll(
                 }
             }
         });
+        ui.separator();
+        if ui.button("Preferences → Shortcuts…").clicked() {
+            editor.about_modal.close();
+            editor.preferences_modal = crate::preferences::PreferencesModalState::Open {
+                capturing: None,
+            };
+            ui.close();
+        }
     });
 
-    // Handle pointer interactions (playhead line drag + select/snap/drag blobs)
-    let hit_clean = hit_blob.map(|(m, b, sr, _)| (m, b, sr));
+    // Handle pointer interactions (playhead line drag + separation tool + marquee + blob edits)
+    let hit_clean = hit_blob.map(|(m, b, sr, _, r)| (m, b, sr, r));
     handle_blob_interaction(
         editor,
         ui,
@@ -293,10 +538,23 @@ pub(crate) fn draw_piano_roll(
         canvas_rect,
         doc_dur,
         hit_clean,
+        hit_sep_clean,
         &regions,
         pitch_center,
         global_formant,
     );
+
+    // Draw active marquee box selection rectangle on top of blobs.
+    if let (Some(origin), Some(cur)) = (editor.marquee_origin, response.interact_pointer_pos()) {
+        let mrect = Rect::from_two_pos(origin, cur).intersect(canvas_rect);
+        canvas_painter.rect(
+            mrect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(34, 178, 194, 34),
+            Stroke::new(1.1, Palette::ACCENT_CYAN),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     // Live vertical playhead line across the canvas
     let playhead_sec = shared.playhead_samples() as f64 / shared.sample_rate().max(1.0);
@@ -588,10 +846,11 @@ fn blob_screen_rect(
     blob: &NoteBlob,
 ) -> Rect {
     let sr = reg.sample_rate.max(1.0);
-    let start_sec = reg.start_sec
-        + (blob.start_sample as i64 + blob.time_offset_samples) as f64 / sr
-        - reg.mod_offset_sec;
-    let dur_sec = (blob.duration_samples as f64 / sr).max(0.02);
+    let start_sec =
+        reg.start_sec + blob.effective_logical_start_sample() as f64 / sr - reg.mod_offset_sec;
+    let end_sec =
+        reg.start_sec + blob.effective_logical_end_sample() as f64 / sr - reg.mod_offset_sec;
+    let dur_sec = (end_sec - start_sec).max(0.015);
     let x0 =
         canvas_rect.min.x + ((start_sec - editor.scroll_seconds) as f32) * editor.px_per_second;
     let x1 = (x0 + (dur_sec as f32) * editor.px_per_second).max(x0 + 8.0);
@@ -600,6 +859,165 @@ fn blob_screen_rect(
     let half_h =
         (editor.px_per_semitone * 0.42 * blob.rms_level.clamp(0.45, 1.0)).clamp(3.0, max_half_h);
     Rect::from_min_max(Pos2::new(x0, cy - half_h), Pos2::new(x1, cy + half_h))
+}
+
+/// Draw soft (thin vertical line + pitch glide link) and hard (bracket) note separations
+/// and hit-test the pointer against separation boundaries.
+#[allow(clippy::too_many_lines)]
+fn draw_and_hittest_separations(
+    editor: &SoralusEditorUi,
+    painter: &egui::Painter,
+    canvas_rect: Rect,
+    reg: &RenderableRegion,
+    blob_rects: &BTreeMap<NoteBlobId, (&NoteBlob, Rect)>,
+    pointer_pos: Option<Pos2>,
+    hit_sep: &mut Option<(HitSeparation, f32)>,
+) {
+    let sep_tool_active = matches!(
+        editor.tool,
+        EditTool::NoteSeparation | EditTool::SeparationType
+    );
+
+    for &sep in &reg.separations {
+        let (Some(&(left, left_rect)), Some(&(right, right_rect))) = (
+            blob_rects.get(&sep.left_blob_id),
+            blob_rects.get(&sep.right_blob_id),
+        ) else {
+            continue;
+        };
+
+        let sep_x = f32::midpoint(left_rect.max.x, right_rect.min.x);
+        if sep_x < canvas_rect.min.x - 10.0 || sep_x > canvas_rect.max.x + 10.0 {
+            continue;
+        }
+        let y_top = left_rect.min.y.min(right_rect.min.y) - 3.0;
+        let y_bot = left_rect.max.y.max(right_rect.max.y) + 3.0;
+
+        let mut hovered = false;
+        if let Some(p) = pointer_pos {
+            let dx = (p.x - sep_x).abs();
+            if dx <= 6.5 && p.y >= y_top - 4.0 && p.y <= y_bot + 4.0 {
+                hovered = true;
+                let better = hit_sep.as_ref().is_none_or(|prev| dx < prev.1);
+                if better {
+                    let boundary_sample =
+                        usize::midpoint(left.logical_end_sample(), right.logical_start_sample());
+                    *hit_sep = Some((
+                        HitSeparation {
+                            mod_id: reg.mod_id,
+                            separation: sep,
+                            sample_rate: reg.sample_rate,
+                            boundary_sample,
+                            screen_x: sep_x,
+                        },
+                        dx,
+                    ));
+                }
+            }
+        }
+
+        let is_dragged = editor.sep_drag.as_ref().is_some_and(|d| {
+            d.mod_id == reg.mod_id
+                && d.targets
+                    .iter()
+                    .any(|&(l, r, _)| l == sep.left_blob_id && r == sep.right_blob_id)
+        });
+
+        match sep.kind {
+            SeparationKind::Soft => {
+                // Soft separation: thin vertical line between notes + continuous pitch-curve bridge.
+                if left.kind != BlobKind::Percussive && right.kind != BlobKind::Percussive {
+                    let left_shift = left.pitch_offset_semitones + left.fine_cents / 100.0;
+                    let right_shift = right.pitch_offset_semitones + right.fine_cents / 100.0;
+                    let left_end_midi = left
+                        .pitch_contour
+                        .last()
+                        .copied()
+                        .unwrap_or(left.detected_midi)
+                        + left_shift;
+                    let right_start_midi = right
+                        .pitch_contour
+                        .first()
+                        .copied()
+                        .unwrap_or(right.detected_midi)
+                        + right_shift;
+                    let y0 = midi_to_y(editor, canvas_rect, left_end_midi)
+                        .clamp(left_rect.min.y + 1.0, left_rect.max.y - 1.0);
+                    let y1 = midi_to_y(editor, canvas_rect, right_start_midi)
+                        .clamp(right_rect.min.y + 1.0, right_rect.max.y - 1.0);
+                    painter.line_segment(
+                        [
+                            Pos2::new(left_rect.max.x, y0),
+                            Pos2::new(right_rect.min.x, y1),
+                        ],
+                        Stroke::new(1.5, Color32::from_rgb(28, 36, 52)),
+                    );
+                }
+
+                let line_color = if is_dragged || (hovered && sep_tool_active) {
+                    Palette::ACCENT_CYAN
+                } else if sep_tool_active {
+                    Color32::from_rgb(26, 32, 46)
+                } else {
+                    Color32::from_rgba_unmultiplied(28, 34, 48, 165)
+                };
+                let width = if is_dragged || (hovered && sep_tool_active) {
+                    2.2
+                } else {
+                    1.2
+                };
+                painter.line_segment(
+                    [Pos2::new(sep_x, y_top), Pos2::new(sep_x, y_bot)],
+                    Stroke::new(width, line_color),
+                );
+            }
+            SeparationKind::Hard => {
+                // Hard separation: bracket glyphs (']' on left note end, '[' on right note start).
+                let bracket_color = if is_dragged || (hovered && sep_tool_active) {
+                    Palette::ACCENT_ORANGE
+                } else if sep_tool_active {
+                    Color32::from_rgb(20, 26, 38)
+                } else {
+                    Color32::from_rgba_unmultiplied(24, 30, 44, 195)
+                };
+                let stroke = Stroke::new(
+                    if is_dragged || (hovered && sep_tool_active) {
+                        2.1
+                    } else {
+                        1.5
+                    },
+                    bracket_color,
+                );
+                let tick = 4.5_f32;
+                let lx = (left_rect.max.x - 0.5).min(sep_x - 1.0);
+                let rx = (right_rect.min.x + 0.5).max(sep_x + 1.0);
+                // Left closing bracket ']'
+                let ly0 = left_rect.min.y - 1.5;
+                let ly1 = left_rect.max.y + 1.5;
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(lx - tick, ly0),
+                        Pos2::new(lx, ly0),
+                        Pos2::new(lx, ly1),
+                        Pos2::new(lx - tick, ly1),
+                    ],
+                    stroke,
+                ));
+                // Right opening bracket '['
+                let ry0 = right_rect.min.y - 1.5;
+                let ry1 = right_rect.max.y + 1.5;
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(rx + tick, ry0),
+                        Pos2::new(rx, ry0),
+                        Pos2::new(rx, ry1),
+                        Pos2::new(rx + tick, ry1),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+    }
 }
 
 fn draw_note_blob(
@@ -726,7 +1144,8 @@ fn handle_blob_interaction(
     response: &egui::Response,
     canvas_rect: Rect,
     doc_dur: f64,
-    hit_blob: Option<(AudioModificationId, NoteBlob, f64)>,
+    hit_blob: Option<(AudioModificationId, NoteBlob, f64, Rect)>,
+    hit_sep: Option<HitSeparation>,
     regions: &[RenderableRegion],
     pitch_center: f32,
     global_formant: f32,
@@ -771,33 +1190,246 @@ fn handle_blob_interaction(
         }
     }
 
-    if response.double_clicked()
-        && let Some((mod_id, mut blob, _)) = hit_blob.clone()
-    {
-        blob.snap_to_nearest_semitone();
-        shared.upsert_blob_edit(mod_id, blob.to_edit());
-        shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
-        return;
+    // Active horizontal drag of one or more note separations (Note Separation Tool).
+    if let Some(sep_drag) = editor.sep_drag.clone() {
+        if response.dragged() {
+            if let Some(cur_pos) = response.interact_pointer_pos() {
+                let dx = cur_pos.x - sep_drag.start_pointer_x;
+                let delta_sec = f64::from(dx) / f64::from(editor.px_per_second.max(1.0));
+                let delta_samples = (delta_sec * sep_drag.sample_rate).round() as i64;
+                let moves: Vec<(NoteBlobId, NoteBlobId, usize)> = sep_drag
+                    .targets
+                    .iter()
+                    .map(|&(l, r, init_s)| (l, r, (init_s as i64 + delta_samples).max(0) as usize))
+                    .collect();
+                shared.move_separations(sep_drag.mod_id, &moves);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if response.drag_stopped() {
+            editor.sep_drag = None;
+            ui.ctx().request_repaint();
+            return;
+        }
     }
 
-    if response.drag_started() {
-        if let Some((mod_id, blob, _)) = hit_blob {
-            editor.selected = Some((mod_id, blob.id));
-            if let Some(pos) = response.interact_pointer_pos() {
-                editor.drag_origin = Some(DragOrigin {
-                    mod_id,
-                    blob_id: blob.id,
-                    detected_midi: blob.detected_midi,
-                    start_pitch_offset: blob.pitch_offset_semitones,
-                    start_fine_cents: blob.fine_cents,
-                    start_formant_shift: blob.formant_shift_semitones,
-                    start_time_offset: blob.time_offset_samples,
-                    start_gain_db: blob.gain_db,
-                    start_muted: blob.muted,
-                    start_pointer: pos,
-                });
+    // Active marquee box-selection drag on empty canvas.
+    if let Some(origin) = editor.marquee_origin {
+        if response.dragged() {
+            if let Some(cur) = response.interact_pointer_pos() {
+                let mrect = Rect::from_two_pos(origin, cur).intersect(canvas_rect);
+                let mut picked = Vec::new();
+                for reg in regions {
+                    for b in &reg.blobs {
+                        let br = blob_screen_rect(editor, canvas_rect, reg, b);
+                        if mrect.intersects(br) {
+                            picked.push((reg.mod_id, b.id));
+                        }
+                    }
+                }
+                editor.select_many(picked);
             }
-            shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
+            ui.ctx().request_repaint();
+            return;
+        }
+        if response.drag_stopped() {
+            editor.marquee_origin = None;
+            ui.ctx().request_repaint();
+            return;
+        }
+    }
+
+    // Double-click interactions depend on active tool.
+    if response.double_clicked() {
+        match editor.tool {
+            EditTool::NoteSeparation => {
+                // 1) Double-click on an existing separation -> remove it (and separations of other selected notes).
+                if let Some(hs) = hit_sep {
+                    let mut pairs = vec![(hs.separation.left_blob_id, hs.separation.right_blob_id)];
+                    let sel_ids = editor.selected_ids_for_mod(hs.mod_id);
+                    if sel_ids.len() > 1
+                        && let Some(reg) = regions.iter().find(|r| r.mod_id == hs.mod_id)
+                    {
+                        for s in &reg.separations {
+                            let touches_sel = sel_ids.contains(&s.left_blob_id)
+                                || sel_ids.contains(&s.right_blob_id);
+                            let pair = (s.left_blob_id, s.right_blob_id);
+                            if touches_sel && !pairs.contains(&pair) {
+                                pairs.push(pair);
+                            }
+                        }
+                    }
+                    let removed = shared.remove_separations(hs.mod_id, &pairs);
+                    if removed > 0 {
+                        editor.select_single((hs.mod_id, hs.separation.left_blob_id));
+                        editor.set_banner(format!("Removed {removed} note separation(s)"));
+                    }
+                    return;
+                }
+                // 2) Double-click inside a note -> insert a note separation (and across all overlapping selected notes).
+                if let (Some((mod_id, blob, reg_sr, _)), Some(pos)) =
+                    (hit_blob.clone(), response.interact_pointer_pos())
+                    && let Some(reg) = regions.iter().find(|r| r.mod_id == mod_id)
+                {
+                    let click_sec = editor.scroll_seconds
+                        + f64::from(pos.x - canvas_rect.min.x)
+                            / f64::from(editor.px_per_second.max(1.0));
+                    let source_sec = (click_sec - reg.start_sec + reg.mod_offset_sec).max(0.0);
+                    let click_sample = (source_sec * reg_sr).round() as i64;
+                    let split_sample = (click_sample - blob.time_offset_samples).max(0) as usize;
+
+                    let sel_ids = editor.selected_ids_for_mod(mod_id);
+                    let target_ids: Vec<NoteBlobId> =
+                        if sel_ids.len() > 1 && sel_ids.contains(&blob.id) {
+                            // Split all overlapping selected notes that span this timestamp.
+                            reg.blobs
+                                .iter()
+                                .filter(|b| {
+                                    sel_ids.contains(&b.id)
+                                        && split_sample > b.logical_start_sample()
+                                        && split_sample < b.logical_end_sample()
+                                })
+                                .map(|b| b.id)
+                                .collect()
+                        } else {
+                            vec![blob.id]
+                        };
+
+                    let pairs = shared.split_notes_at_sample(mod_id, &target_ids, split_sample);
+                    if !pairs.is_empty() {
+                        let mut next_sel = Vec::with_capacity(pairs.len() * 2);
+                        for (l, r) in &pairs {
+                            next_sel.push((mod_id, *l));
+                            next_sel.push((mod_id, *r));
+                        }
+                        editor.select_many(next_sel);
+                        editor.set_banner(format!("Inserted {} note separation(s)", pairs.len()));
+                        if let Some((l, _)) = pairs.first() {
+                            shared.audition_blob(mod_id, *l, pitch_center, global_formant);
+                        }
+                    }
+                    return;
+                }
+            }
+            EditTool::SeparationType => {
+                // Double-click on a separation -> toggle between Hard and Soft.
+                if let Some(hs) = hit_sep {
+                    let mut pairs = vec![(hs.separation.left_blob_id, hs.separation.right_blob_id)];
+                    let sel_ids = editor.selected_ids_for_mod(hs.mod_id);
+                    if sel_ids.len() > 1
+                        && let Some(reg) = regions.iter().find(|r| r.mod_id == hs.mod_id)
+                    {
+                        for s in &reg.separations {
+                            let touches_sel = sel_ids.contains(&s.left_blob_id)
+                                || sel_ids.contains(&s.right_blob_id);
+                            let pair = (s.left_blob_id, s.right_blob_id);
+                            if touches_sel && !pairs.contains(&pair) {
+                                pairs.push(pair);
+                            }
+                        }
+                    }
+                    match shared.toggle_separations_kind(hs.mod_id, &pairs) {
+                        Ok(toggled) => {
+                            let kind_str = match toggled[0].2 {
+                                SeparationKind::Soft => "Soft",
+                                SeparationKind::Hard => "Hard",
+                            };
+                            editor.set_banner(format!(
+                                "Switched {} separation(s) to {kind_str}",
+                                toggled.len()
+                            ));
+                        }
+                        Err(msg) => {
+                            editor.set_banner(msg.to_owned());
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {
+                if let Some((mod_id, mut blob, _, _)) = hit_blob.clone() {
+                    blob.snap_to_nearest_semitone();
+                    shared.upsert_blob_edit(mod_id, blob.to_edit());
+                    shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
+                    return;
+                }
+            }
+        }
+    }
+
+    let add_select_mod = ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
+
+    if response.drag_started() {
+        // Note Separation Tool: dragging a separation moves it horizontally (and synced separations of other selected notes).
+        if editor.tool == EditTool::NoteSeparation
+            && let Some(hs) = hit_sep
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let mut targets = vec![(
+                hs.separation.left_blob_id,
+                hs.separation.right_blob_id,
+                hs.boundary_sample,
+            )];
+            let sel_ids = editor.selected_ids_for_mod(hs.mod_id);
+            if sel_ids.len() > 1
+                && let Some(reg) = regions.iter().find(|r| r.mod_id == hs.mod_id)
+            {
+                for s in &reg.separations {
+                    if (s.left_blob_id == hs.separation.left_blob_id
+                        && s.right_blob_id == hs.separation.right_blob_id)
+                        || !(sel_ids.contains(&s.left_blob_id)
+                            || sel_ids.contains(&s.right_blob_id))
+                    {
+                        continue;
+                    }
+                    if let (Some(lb), Some(rb)) = (
+                        reg.blobs.iter().find(|b| b.id == s.left_blob_id),
+                        reg.blobs.iter().find(|b| b.id == s.right_blob_id),
+                    ) {
+                        let boundary =
+                            usize::midpoint(lb.logical_end_sample(), rb.logical_start_sample());
+                        targets.push((s.left_blob_id, s.right_blob_id, boundary));
+                    }
+                }
+            }
+            editor.sep_drag = Some(SeparationDragState {
+                mod_id: hs.mod_id,
+                sample_rate: hs.sample_rate,
+                start_pointer_x: pos.x,
+                targets,
+            });
+            return;
+        }
+
+        if let Some((mod_id, blob, _, blob_rect)) = hit_blob {
+            if !editor.is_selected(mod_id, blob.id) {
+                editor.select_single((mod_id, blob.id));
+            }
+            if !matches!(
+                editor.tool,
+                EditTool::NoteSeparation | EditTool::SeparationType
+            ) {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let resize_right_edge =
+                        editor.tool == EditTool::Timing && (pos.x - blob_rect.max.x).abs() <= 5.0;
+                    editor.drag_origin = Some(DragOrigin {
+                        mod_id,
+                        blob_id: blob.id,
+                        detected_midi: blob.detected_midi,
+                        start_pitch_offset: blob.pitch_offset_semitones,
+                        start_fine_cents: blob.fine_cents,
+                        start_formant_shift: blob.formant_shift_semitones,
+                        start_time_offset: blob.time_offset_samples,
+                        start_end_offset: blob.end_offset_samples,
+                        start_gain_db: blob.gain_db,
+                        start_muted: blob.muted,
+                        resize_right_edge,
+                        start_pointer: pos,
+                    });
+                }
+                shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
+            }
         } else if let Some(pos) = response.interact_pointer_pos() {
             let playhead_sec = shared.playhead_samples() as f64 / sr;
             let playhead_x = canvas_rect.min.x
@@ -812,18 +1444,23 @@ fn handle_blob_interaction(
                 ui.ctx().request_repaint();
                 return;
             }
-            editor.selected = None;
+            editor.clear_selection();
             editor.drag_origin = None;
+            editor.marquee_origin = Some(pos);
         } else {
-            editor.selected = None;
+            editor.clear_selection();
             editor.drag_origin = None;
         }
     } else if response.clicked() {
-        if let Some((mod_id, blob, _)) = hit_blob {
-            editor.selected = Some((mod_id, blob.id));
+        if let Some((mod_id, blob, _, _)) = hit_blob {
+            if add_select_mod {
+                editor.toggle_select((mod_id, blob.id));
+            } else {
+                editor.select_single((mod_id, blob.id));
+            }
             shared.audition_blob(mod_id, blob.id, pitch_center, global_formant);
-        } else {
-            editor.selected = None;
+        } else if hit_sep.is_none() {
+            editor.clear_selection();
         }
     }
 
@@ -832,15 +1469,23 @@ fn handle_blob_interaction(
     {
         let delta = cur_pos - origin.start_pointer;
         let fine_mod = ui.input(|i| i.modifiers.alt || i.modifiers.shift);
-        let sr = regions
+        let reg_sr = regions
             .iter()
             .find(|r| r.mod_id == origin.mod_id)
             .map_or(48_000.0, |r| r.sample_rate);
+
+        if origin.resize_right_edge {
+            let delta_sec = f64::from(delta.x) / f64::from(editor.px_per_second);
+            let next_end_offset = origin.start_end_offset + (delta_sec * reg_sr).round() as i64;
+            shared.adjust_note_end_timing(origin.mod_id, origin.blob_id, next_end_offset);
+            return;
+        }
 
         let mut pitch_offset = origin.start_pitch_offset;
         let mut fine_cents = origin.start_fine_cents;
         let mut formant_shift = origin.start_formant_shift;
         let mut time_offset = origin.start_time_offset;
+        let mut end_offset = origin.start_end_offset;
         let mut gain_db = origin.start_gain_db;
 
         match editor.tool {
@@ -858,7 +1503,9 @@ fn handle_blob_interaction(
             }
             EditTool::Timing => {
                 let delta_sec = f64::from(delta.x) / f64::from(editor.px_per_second);
-                time_offset = origin.start_time_offset + (delta_sec * sr).round() as i64;
+                let delta_samples = (delta_sec * reg_sr).round() as i64;
+                time_offset = origin.start_time_offset + delta_samples;
+                end_offset = origin.start_end_offset + delta_samples;
             }
             EditTool::Gain => {
                 gain_db = (origin.start_gain_db - delta.y * 0.12).clamp(-24.0, 12.0);
@@ -867,6 +1514,7 @@ fn handle_blob_interaction(
                 let delta_fmt = -delta.y / (editor.px_per_semitone * 0.8);
                 formant_shift = (origin.start_formant_shift + delta_fmt).clamp(-12.0, 12.0);
             }
+            EditTool::NoteSeparation | EditTool::SeparationType => {}
         }
 
         shared.upsert_blob_edit(
@@ -877,6 +1525,7 @@ fn handle_blob_interaction(
                 fine_cents,
                 formant_shift_semitones: formant_shift,
                 time_offset_samples: time_offset,
+                end_offset_samples: end_offset,
                 gain_db,
                 muted: origin.start_muted,
             },
@@ -947,6 +1596,7 @@ mod tests {
             peaks: Arc::new(Vec::new()),
             sibilance_regions: Vec::new(),
             blobs: Vec::new(),
+            separations: Vec::new(),
         };
         let blob = NoteBlob {
             id: 1,
@@ -958,6 +1608,7 @@ mod tests {
             fine_cents: cents0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: 1.0,

@@ -2,9 +2,11 @@ use crate::analysis::{AnalysisConfig, analyze_audio_source_full, apply_analysis_
 use crate::io::{AudioLoadError, load_audio_file};
 use crate::model::{
     AlgorithmMode, AnalysisStatus, AraStatusSnapshot, AudioModificationData, AudioModificationId,
-    AudioSourceData, AudioSourceId, HarmonicTrack, NoteBlobEdit, NoteBlobId, PlaybackRegionData,
-    RenderPlan, SoralusDocument, TempoPoint, TimeSignaturePoint, VocalInputType,
+    AudioSourceData, AudioSourceId, HarmonicTrack, NoteBlobEdit, NoteBlobId, NoteSeparation,
+    PlaybackRegionData, RenderPlan, SeparationKind, SoralusDocument, TempoPoint,
+    TimeSignaturePoint, VocalInputType,
 };
+use crate::separation;
 use crossbeam_queue::ArrayQueue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -92,6 +94,8 @@ pub struct PersistedEdits {
     pub source_algorithms: BTreeMap<AudioSourceId, AlgorithmMode>,
     #[serde(default)]
     pub source_input_types: BTreeMap<AudioSourceId, VocalInputType>,
+    #[serde(default)]
+    pub source_separations: BTreeMap<AudioSourceId, Vec<NoteSeparation>>,
 }
 
 /// Per-instance shared state stored as a `#[skip]` field on `SoralusParams`.
@@ -832,6 +836,278 @@ impl SoralusSharedState {
         });
     }
 
+    /// Adjust the end-edge timing offset of `blob_id` on `mod_id`.
+    ///
+    /// If the separation between `blob_id` and its following note is [`SeparationKind::Soft`],
+    /// the following note's `time_offset_samples` moves along with it so no gap opens.
+    /// If [`SeparationKind::Hard`] (or no separation), the following note stays independent.
+    pub fn adjust_note_end_timing(
+        &self,
+        mod_id: AudioModificationId,
+        blob_id: NoteBlobId,
+        new_end_offset_samples: i64,
+    ) {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return;
+            };
+            let soft_next_id = doc.sources.get(&source_id).and_then(|src| {
+                src.separations.iter().find_map(|s| {
+                    if s.left_blob_id == blob_id && s.kind == SeparationKind::Soft {
+                        Some(s.right_blob_id)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let eff_blobs = doc.effective_blobs_for_modification(mod_id);
+            let Some(mut cur_edit) = eff_blobs
+                .iter()
+                .find(|b| b.id == blob_id)
+                .map(crate::model::NoteBlob::to_edit)
+            else {
+                return;
+            };
+            cur_edit.end_offset_samples = new_end_offset_samples;
+
+            let next_edit = soft_next_id.and_then(|nid| {
+                eff_blobs.iter().find(|b| b.id == nid).map(|nb| {
+                    let mut e = nb.to_edit();
+                    e.time_offset_samples = new_end_offset_samples;
+                    e
+                })
+            });
+
+            if let Some(m) = doc.modifications.get_mut(&mod_id) {
+                m.edits.insert(blob_id, cur_edit);
+                if let Some(ne) = next_edit {
+                    m.edits.insert(ne.blob_id, ne);
+                }
+            }
+        });
+    }
+
+    /// Split one or more (potentially overlapping) note blobs at `split_sample` (source samples).
+    pub fn split_notes_at_sample(
+        &self,
+        mod_id: AudioModificationId,
+        blob_ids: &[NoteBlobId],
+        split_sample: usize,
+    ) -> Vec<(NoteBlobId, NoteBlobId)> {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return Vec::new();
+            };
+            let Some(mut source) = doc.sources.remove(&source_id) else {
+                return Vec::new();
+            };
+            let pairs = separation::split_blobs_at_sample(
+                &mut source,
+                &mut doc.modifications,
+                blob_ids,
+                split_sample,
+            );
+            doc.sources.insert(source_id, source);
+            pairs
+        })
+    }
+
+    /// Automatically separate one or more note blobs ("Separate Note" command).
+    pub fn auto_separate_notes(
+        &self,
+        mod_id: AudioModificationId,
+        blob_ids: &[NoteBlobId],
+    ) -> Vec<(NoteBlobId, NoteBlobId)> {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return Vec::new();
+            };
+            let Some(mut source) = doc.sources.remove(&source_id) else {
+                return Vec::new();
+            };
+            let pairs =
+                separation::auto_separate_blobs(&mut source, &mut doc.modifications, blob_ids);
+            doc.sources.insert(source_id, source);
+            pairs
+        })
+    }
+
+    /// Separate one or more melodic notes along pronounced pitch-curve slopes ("Separate Notes as Trills").
+    ///
+    /// # Errors
+    /// Returns an error string if the active algorithm is not [`AlgorithmMode::Melodic`].
+    pub fn separate_notes_as_trills(
+        &self,
+        mod_id: AudioModificationId,
+        blob_ids: &[NoteBlobId],
+    ) -> Result<Vec<NoteBlobId>, &'static str> {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return Err("unknown modification");
+            };
+            let Some(mut source) = doc.sources.remove(&source_id) else {
+                return Err("unknown audio source");
+            };
+            if source.algorithm != AlgorithmMode::Melodic {
+                doc.sources.insert(source_id, source);
+                return Err("Separate Notes as Trills is only available in Melodic mode");
+            }
+            let mut created = Vec::new();
+            for &bid in blob_ids {
+                created.extend(separation::separate_blob_as_trills(
+                    &mut source,
+                    &mut doc.modifications,
+                    bid,
+                ));
+            }
+            doc.sources.insert(source_id, source);
+            Ok(created)
+        })
+    }
+
+    /// Move one or more note separations horizontally to their new target source sample positions.
+    pub fn move_separations(
+        &self,
+        mod_id: AudioModificationId,
+        moves: &[(NoteBlobId, NoteBlobId, usize)],
+    ) -> usize {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return 0;
+            };
+            let Some(mut source) = doc.sources.remove(&source_id) else {
+                return 0;
+            };
+            let mut count = 0usize;
+            for &(left_id, right_id, target_sample) in moves {
+                if separation::move_separation(
+                    &mut source,
+                    &mut doc.modifications,
+                    left_id,
+                    right_id,
+                    target_sample,
+                ) {
+                    count += 1;
+                }
+            }
+            doc.sources.insert(source_id, source);
+            count
+        })
+    }
+
+    /// Remove one or more note separations by merging each `(left_id, right_id)` pair.
+    pub fn remove_separations(
+        &self,
+        mod_id: AudioModificationId,
+        pairs: &[(NoteBlobId, NoteBlobId)],
+    ) -> usize {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return 0;
+            };
+            let Some(mut source) = doc.sources.remove(&source_id) else {
+                return 0;
+            };
+            // Process from rightmost to leftmost so chained removals resolve cleanly!
+            let mut ordered: Vec<(usize, NoteBlobId, NoteBlobId)> = pairs
+                .iter()
+                .filter_map(|&(l, r)| {
+                    let pos = source
+                        .detected_blobs
+                        .iter()
+                        .find(|b| b.id == l)
+                        .map(crate::model::NoteBlob::logical_start_sample)?;
+                    Some((pos, l, r))
+                })
+                .collect();
+            ordered.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            let mut removed = 0usize;
+            for (_pos, left_id, right_id) in ordered {
+                if separation::merge_blobs(&mut source, &mut doc.modifications, left_id, right_id)
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
+            doc.sources.insert(source_id, source);
+            removed
+        })
+    }
+
+    /// Merge a single selected note with the note that immediately follows it ("Merge Notes").
+    pub fn merge_note_with_next(
+        &self,
+        mod_id: AudioModificationId,
+        blob_id: NoteBlobId,
+    ) -> Option<NoteBlobId> {
+        self.write_document(|doc| {
+            let source_id = doc.modifications.get(&mod_id)?.source_id;
+            let mut source = doc.sources.remove(&source_id)?;
+            let next_id = separation::find_following_blob_id(&source, blob_id);
+            let res = next_id.and_then(|rid| {
+                separation::merge_blobs(&mut source, &mut doc.modifications, blob_id, rid)
+            });
+            doc.sources.insert(source_id, source);
+            res
+        })
+    }
+
+    /// Toggle separation type (`Soft` <-> `Hard`) on one or more separations.
+    ///
+    /// # Errors
+    /// Returns an error message if none of the separations could be toggled (e.g., original hard separation).
+    pub fn toggle_separations_kind(
+        &self,
+        mod_id: AudioModificationId,
+        pairs: &[(NoteBlobId, NoteBlobId)],
+    ) -> Result<Vec<(NoteBlobId, NoteBlobId, SeparationKind)>, &'static str> {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return Err("unknown modification");
+            };
+            let Some(source) = doc.sources.get_mut(&source_id) else {
+                return Err("unknown audio source");
+            };
+            let mut toggled = Vec::new();
+            let mut last_err = "separation not found";
+            for &(l, r) in pairs {
+                match separation::toggle_separation_kind(source, l, r) {
+                    Ok(kind) => toggled.push((l, r, kind)),
+                    Err(e) => last_err = e,
+                }
+            }
+            if toggled.is_empty() {
+                Err(last_err)
+            } else {
+                Ok(toggled)
+            }
+        })
+    }
+
+    /// Explicitly set the separation type (`Soft` or `Hard`) for `(left_id, right_id)`.
+    ///
+    /// # Errors
+    /// Returns an error if the separation does not exist or cannot be converted to `Soft`.
+    pub fn set_separation_kind(
+        &self,
+        mod_id: AudioModificationId,
+        left_id: NoteBlobId,
+        right_id: NoteBlobId,
+        kind: SeparationKind,
+    ) -> Result<SeparationKind, &'static str> {
+        self.write_document(|doc| {
+            let Some(source_id) = doc.modifications.get(&mod_id).map(|m| m.source_id) else {
+                return Err("unknown modification");
+            };
+            let Some(source) = doc.sources.get_mut(&source_id) else {
+                return Err("unknown audio source");
+            };
+            separation::set_separation_kind(source, left_id, right_id, kind)
+        })
+    }
+
     /// Reset all blob edits across all modifications.
     pub fn reset_all_edits(&self) {
         self.write_document(|doc| {
@@ -892,7 +1168,7 @@ impl SoralusSharedState {
     #[must_use]
     pub fn serialize_edits(&self) -> Vec<u8> {
         let payload = self.read_document(|doc| PersistedEdits {
-            version: 2,
+            version: 3,
             modifications: doc
                 .modifications
                 .iter()
@@ -908,11 +1184,16 @@ impl SoralusSharedState {
                 .iter()
                 .map(|(&id, s)| (id, s.input_type))
                 .collect(),
+            source_separations: doc
+                .sources
+                .iter()
+                .map(|(&id, s)| (id, s.separations.clone()))
+                .collect(),
         });
         serde_json::to_vec(&payload).unwrap_or_default()
     }
 
-    /// Restore user note-blob edits from JSON bytes (compatible with v1 and v2 archives).
+    /// Restore user note-blob edits from JSON bytes (compatible with v1, v2, and v3 archives).
     pub fn deserialize_edits(&self, bytes: &[u8]) -> bool {
         let Ok(payload) = serde_json::from_slice::<PersistedEdits>(bytes) else {
             return false;
@@ -921,6 +1202,19 @@ impl SoralusSharedState {
             for (mod_id, edits) in payload.modifications {
                 if let Some(m) = doc.modifications.get_mut(&mod_id) {
                     m.edits = edits;
+                }
+            }
+            for (src_id, seps) in payload.source_separations {
+                if let Some(s) = doc.sources.get_mut(&src_id) {
+                    for persisted in seps {
+                        if let Some(existing) = s.separations.iter_mut().find(|cur| {
+                            cur.left_blob_id == persisted.left_blob_id
+                                && cur.right_blob_id == persisted.right_blob_id
+                        }) {
+                            existing.kind = persisted.kind;
+                            existing.can_be_soft = persisted.can_be_soft;
+                        }
+                    }
                 }
             }
         });
@@ -990,6 +1284,7 @@ mod tests {
                 fine_cents: 15.0,
                 formant_shift_semitones: 3.5,
                 time_offset_samples: -240,
+                end_offset_samples: 0,
                 gain_db: 1.5,
                 muted: true,
             },
@@ -1050,6 +1345,47 @@ mod tests {
             let reg = doc.regions.get(&src_id).expect("transfer region");
             assert!((reg.start_in_playback_seconds - 1.0).abs() < 1e-6);
             assert_eq!(doc.sources[&src_id].detected_blobs.len(), 1);
+        });
+    }
+
+    #[test]
+    fn soft_separation_links_end_timing_while_hard_keeps_notes_independent() {
+        let state = SoralusSharedState::new();
+        state.load_demo_melody();
+        let (mod_id, first_id, mid_sample) = state.read_document(|doc| {
+            let mod_id = *doc.modifications.keys().next().unwrap();
+            let src = doc.sources.values().next().unwrap();
+            let b = &src.detected_blobs[0];
+            let mid = usize::midpoint(b.logical_start_sample(), b.logical_end_sample());
+            (mod_id, b.id, mid)
+        });
+
+        let pairs = state.split_notes_at_sample(mod_id, &[first_id], mid_sample);
+        assert_eq!(pairs.len(), 1);
+        let (left_id, right_id) = pairs[0];
+
+        // Initially Soft: adjusting left's end moves right's start identically.
+        state.adjust_note_end_timing(mod_id, left_id, 600);
+        state.read_document(|doc| {
+            let blobs = doc.effective_blobs_for_modification(mod_id);
+            let left = blobs.iter().find(|b| b.id == left_id).unwrap();
+            let right = blobs.iter().find(|b| b.id == right_id).unwrap();
+            assert_eq!(left.end_offset_samples, 600);
+            assert_eq!(right.time_offset_samples, 600);
+        });
+
+        // Switch to Hard: adjusting left's end no longer affects right's start.
+        assert_eq!(
+            state.set_separation_kind(mod_id, left_id, right_id, SeparationKind::Hard),
+            Ok(SeparationKind::Hard)
+        );
+        state.adjust_note_end_timing(mod_id, left_id, -300);
+        state.read_document(|doc| {
+            let blobs = doc.effective_blobs_for_modification(mod_id);
+            let left = blobs.iter().find(|b| b.id == left_id).unwrap();
+            let right = blobs.iter().find(|b| b.id == right_id).unwrap();
+            assert_eq!(left.end_offset_samples, -300);
+            assert_eq!(right.time_offset_samples, 600);
         });
     }
 }

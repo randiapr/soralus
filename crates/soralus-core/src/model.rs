@@ -146,6 +146,48 @@ pub enum EditTool {
     Timing,
     Gain,
     Formant,
+    /// Note Separation Tool: insert, move, and remove note separations.
+    NoteSeparation,
+    /// Separation Type Tool (sub-tool): toggle separations between soft and hard.
+    SeparationType,
+}
+
+/// Type of boundary separating two consecutive notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparationKind {
+    /// Linked consecutive notes: moving the end of the first note moves the start of the
+    /// second with no gap, and pitch, formant, and amplitude transitions cross the boundary.
+    Soft,
+    /// Independent consecutive notes: no timing link and no pitch/formant/amplitude transitions.
+    #[default]
+    Hard,
+}
+
+/// Separation boundary between two consecutive note blobs on the same source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSeparation {
+    /// Preceding note blob ID.
+    pub left_blob_id: NoteBlobId,
+    /// Following note blob ID.
+    pub right_blob_id: NoteBlobId,
+    /// Current separation type (`Soft` or `Hard`).
+    pub kind: SeparationKind,
+    /// True if this separation may be converted to `Soft` (originally soft, or Percussive material).
+    pub can_be_soft: bool,
+}
+
+/// Fixed-size lock-free neighbor transition descriptor for soft-separated blobs in [`RenderBlob`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftTransition {
+    /// Neighbor note's manual pitch shift in semitones.
+    pub neighbor_pitch_shift_st: f32,
+    /// Neighbor note's formant shift in semitones.
+    pub neighbor_formant_shift_st: f32,
+    /// Neighbor note's linear gain.
+    pub neighbor_gain_linear: f32,
+    /// Half-width of the raised-cosine transition zone in source samples.
+    pub transition_samples: f32,
 }
 
 /// Detected unpitched vocal / sibilant span ("S", "SH", "T", "K", plosives, breaths)
@@ -388,6 +430,10 @@ pub struct AudioSourceData {
     pub analysis_status: AnalysisStatus,
     /// Base detected note blobs from pitch/DNA/onset analysis on this source.
     pub detected_blobs: Vec<NoteBlob>,
+    /// Note separation boundaries (soft/hard) linking consecutive blobs on this source.
+    pub separations: Vec<NoteSeparation>,
+    /// Monotonic blob ID allocator for split operations.
+    pub next_blob_id: NoteBlobId,
     /// Detected sibilance/unpitched regions ("S", "T", "K", breaths) for UI visualization.
     pub sibilance_regions: Vec<SibilanceSpan>,
 }
@@ -416,6 +462,8 @@ impl AudioSourceData {
             peak_cache: Arc::new(peaks),
             analysis_status: AnalysisStatus::Pending,
             detected_blobs: Vec::new(),
+            separations: Vec::new(),
+            next_blob_id: 1,
             sibilance_regions: Vec::new(),
         }
     }
@@ -490,6 +538,9 @@ pub struct NoteBlob {
     pub formant_shift_semitones: f32,
     /// User horizontal timing shift in samples relative to `start_sample`.
     pub time_offset_samples: i64,
+    /// User horizontal end-edge timing shift in samples relative to original note end.
+    #[serde(default)]
+    pub end_offset_samples: i64,
     /// Per-blob level trim in decibels (`-24.0..=+12.0`).
     pub gain_db: f32,
     /// True if this individual vocal note blob is muted (ideal for isolating singers in Vocal DNA mode).
@@ -534,6 +585,46 @@ impl NoteBlob {
         2.0_f32.powf(total / 12.0)
     }
 
+    /// Musical/visual start sample of this blob (excludes leading COLA taper for harmonic tracks
+    /// so consecutive separated notes meet cleanly edge-to-edge).
+    #[must_use]
+    pub fn logical_start_sample(&self) -> usize {
+        if let Some(track) = self.harmonic_track.as_ref() {
+            let half_win = track.window_size / 2;
+            (self.start_sample + half_win).min(self.start_sample + self.duration_samples)
+        } else {
+            self.start_sample
+        }
+    }
+
+    /// Musical/visual end sample of this blob (excludes trailing COLA taper for harmonic tracks
+    /// so consecutive separated notes meet cleanly edge-to-edge).
+    #[must_use]
+    pub fn logical_end_sample(&self) -> usize {
+        if let Some(track) = self.harmonic_track.as_ref() {
+            let half_win = track.window_size / 2;
+            let span = track.frames.len() * track.hop_size;
+            (self.start_sample + half_win + span)
+                .min(self.start_sample + self.duration_samples)
+                .max(self.logical_start_sample())
+        } else {
+            self.start_sample + self.duration_samples
+        }
+    }
+
+    /// Effective musical/visual start sample including user timing shift.
+    #[must_use]
+    pub fn effective_logical_start_sample(&self) -> i64 {
+        self.logical_start_sample() as i64 + self.time_offset_samples
+    }
+
+    /// Effective musical/visual end sample including user end-edge timing shift.
+    #[must_use]
+    pub fn effective_logical_end_sample(&self) -> i64 {
+        let min_end = self.effective_logical_start_sample() + 256;
+        (self.logical_end_sample() as i64 + self.end_offset_samples).max(min_end)
+    }
+
     /// True if the user has modified pitch, formant, timing, gain, or mute away from defaults.
     #[must_use]
     pub fn is_edited(&self) -> bool {
@@ -541,6 +632,7 @@ impl NoteBlob {
             || self.fine_cents.abs() > 1e-3
             || self.formant_shift_semitones.abs() > 1e-4
             || self.time_offset_samples != 0
+            || self.end_offset_samples != 0
             || self.gain_db.abs() > 1e-3
             || self.muted
     }
@@ -558,6 +650,7 @@ impl NoteBlob {
         self.fine_cents = 0.0;
         self.formant_shift_semitones = 0.0;
         self.time_offset_samples = 0;
+        self.end_offset_samples = 0;
         self.gain_db = 0.0;
         self.muted = false;
     }
@@ -571,6 +664,7 @@ impl NoteBlob {
             fine_cents: self.fine_cents,
             formant_shift_semitones: self.formant_shift_semitones,
             time_offset_samples: self.time_offset_samples,
+            end_offset_samples: self.end_offset_samples,
             gain_db: self.gain_db,
             muted: self.muted,
         }
@@ -586,6 +680,8 @@ pub struct NoteBlobEdit {
     #[serde(default)]
     pub formant_shift_semitones: f32,
     pub time_offset_samples: i64,
+    #[serde(default)]
+    pub end_offset_samples: i64,
     pub gain_db: f32,
     #[serde(default)]
     pub muted: bool,
@@ -663,6 +759,7 @@ impl SoralusDocument {
                     blob.fine_cents = edit.fine_cents;
                     blob.formant_shift_semitones = edit.formant_shift_semitones;
                     blob.time_offset_samples = edit.time_offset_samples;
+                    blob.end_offset_samples = edit.end_offset_samples;
                     blob.gain_db = edit.gain_db;
                     blob.muted = edit.muted;
                 }
@@ -691,8 +788,59 @@ impl SoralusDocument {
             let Some(source) = self.sources.get(&modification.source_id) else {
                 continue;
             };
-            let blobs = self
-                .effective_blobs_for_modification(modification.id)
+            let eff_blobs = self.effective_blobs_for_modification(modification.id);
+            let blob_by_id: BTreeMap<NoteBlobId, usize> = eff_blobs
+                .iter()
+                .enumerate()
+                .map(|(idx, b)| (b.id, idx))
+                .collect();
+            let mut soft_prev_map: BTreeMap<NoteBlobId, SoftTransition> = BTreeMap::new();
+            let mut soft_next_map: BTreeMap<NoteBlobId, SoftTransition> = BTreeMap::new();
+            let max_trans_samples = (source.sample_rate * 0.035) as f32;
+            for sep in &source.separations {
+                if sep.kind != SeparationKind::Soft {
+                    continue;
+                }
+                let (Some(&li), Some(&ri)) = (
+                    blob_by_id.get(&sep.left_blob_id),
+                    blob_by_id.get(&sep.right_blob_id),
+                ) else {
+                    continue;
+                };
+                let left = &eff_blobs[li];
+                let right = &eff_blobs[ri];
+                if left.muted || right.muted {
+                    continue;
+                }
+                let left_dur = left.duration_samples as f32;
+                let right_dur = right.duration_samples as f32;
+                let trans = max_trans_samples
+                    .min(left_dur * 0.25)
+                    .min(right_dur * 0.25)
+                    .max(64.0);
+                soft_next_map.insert(
+                    left.id,
+                    SoftTransition {
+                        neighbor_pitch_shift_st: right.pitch_offset_semitones
+                            + right.fine_cents / 100.0,
+                        neighbor_formant_shift_st: right.formant_shift_semitones,
+                        neighbor_gain_linear: 10.0_f32.powf(right.gain_db / 20.0),
+                        transition_samples: trans,
+                    },
+                );
+                soft_prev_map.insert(
+                    right.id,
+                    SoftTransition {
+                        neighbor_pitch_shift_st: left.pitch_offset_semitones
+                            + left.fine_cents / 100.0,
+                        neighbor_formant_shift_st: left.formant_shift_semitones,
+                        neighbor_gain_linear: 10.0_f32.powf(left.gain_db / 20.0),
+                        transition_samples: trans,
+                    },
+                );
+            }
+
+            let blobs = eff_blobs
                 .into_iter()
                 .map(|b| RenderBlob {
                     id: b.id,
@@ -703,9 +851,12 @@ impl SoralusDocument {
                     fine_cents: b.fine_cents,
                     formant_shift_semitones: b.formant_shift_semitones,
                     time_offset_samples: b.time_offset_samples,
+                    end_offset_samples: b.end_offset_samples,
                     gain_linear: 10.0_f32.powf(b.gain_db / 20.0),
                     muted: b.muted,
                     kind: b.kind,
+                    soft_prev: soft_prev_map.get(&b.id).copied(),
+                    soft_next: soft_next_map.get(&b.id).copied(),
                     harmonic_track: b.harmonic_track,
                 })
                 .collect();
@@ -736,9 +887,12 @@ pub struct RenderBlob {
     pub fine_cents: f32,
     pub formant_shift_semitones: f32,
     pub time_offset_samples: i64,
+    pub end_offset_samples: i64,
     pub gain_linear: f32,
     pub muted: bool,
     pub kind: BlobKind,
+    pub soft_prev: Option<SoftTransition>,
+    pub soft_next: Option<SoftTransition>,
     pub harmonic_track: Option<Arc<HarmonicTrack>>,
 }
 
@@ -897,6 +1051,7 @@ mod tests {
             fine_cents: 0.0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: 0.7,

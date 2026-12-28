@@ -91,7 +91,55 @@ pub(crate) fn draw_inspector_bar(
                 ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
             }
 
-            if let Some((mod_id, blob_id)) = editor.selected {
+            let sel_count = editor.selection_count();
+            if sel_count > 1 {
+                ui.label(
+                    RichText::new(format!("{sel_count} notes"))
+                        .color(Palette::ACCENT_CYAN)
+                        .strong(),
+                );
+                ui.separator();
+                let targets: Vec<_> = editor.selected_blobs.iter().copied().collect();
+                if ui
+                    .button(if compact { "Snp" } else { "Snap All" })
+                    .on_hover_text("Snap all selected notes to nearest semitone (S)")
+                    .clicked()
+                {
+                    for &(mod_id, blob_id) in &targets {
+                        if let Some(mut b) = shared.read_document(|doc| {
+                            doc.effective_blobs_for_modification(mod_id)
+                                .into_iter()
+                                .find(|b| b.id == blob_id)
+                        }) {
+                            b.snap_to_nearest_semitone();
+                            shared.upsert_blob_edit(mod_id, b.to_edit());
+                        }
+                    }
+                }
+                if ui
+                    .button(if compact { "Sep" } else { "Separate" })
+                    .on_hover_text("Separate selected notes automatically")
+                    .clicked()
+                {
+                    editor.execute_separate_note(shared, None);
+                }
+                if ui
+                    .button(if compact { "Rst" } else { "Reset All" })
+                    .on_hover_text("Reset edits on selected notes (Del)")
+                    .clicked()
+                {
+                    for &(mod_id, blob_id) in &targets {
+                        if let Some(mut b) = shared.read_document(|doc| {
+                            doc.effective_blobs_for_modification(mod_id)
+                                .into_iter()
+                                .find(|b| b.id == blob_id)
+                        }) {
+                            b.reset_edits();
+                            shared.upsert_blob_edit(mod_id, b.to_edit());
+                        }
+                    }
+                }
+            } else if let Some((mod_id, blob_id)) = editor.selected {
                 let selected_info = shared.read_document(|doc| {
                     let m = doc.modifications.get(&mod_id)?;
                     let sr = doc.sources.get(&m.source_id)?.sample_rate.max(1.0);
@@ -240,9 +288,9 @@ pub(crate) fn draw_inspector_bar(
                     ui.label(RichText::new(msg).color(Color32::from_rgb(200, 210, 225)));
                 } else {
                     let tip = if compact {
-                        "Click blob • Drag to edit • Right-click menu • Alt=Fine"
+                        "Click blob • Drag edit • F6 Separate • Right-click menu"
                     } else {
-                        "Click to audition • Drag to edit • Right-click menu • 1-4 tools • M mute"
+                        "Click/Shift-click select • Drag edit • F6 Separate (F6×2 Type) • Right-click menu"
                     };
                     ui.label(RichText::new(tip).color(Palette::TEXT_MUTED));
                 }
