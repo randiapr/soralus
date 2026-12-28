@@ -5,7 +5,7 @@ use crate::analysis::{AnalysisConfig, AnalysisResult};
 use crate::dsp::fft::{Complex32, Radix2Fft, hann_window};
 use crate::dsp::spectral::analyze_zero_phase_frame;
 use crate::dsp::{compute_rms, mix_to_mono};
-use crate::model::{AudioSourceData, BlobKind, NoteBlob};
+use crate::model::{AudioSourceData, BlobKind, NoteBlob, NoteSeparation, SeparationKind};
 
 const PERC_FFT_SIZE: usize = 1024;
 const PERC_HOP_SIZE: usize = 256;
@@ -23,6 +23,7 @@ pub fn analyze_percussive(
         on_progress(1.0);
         return AnalysisResult {
             blobs: Vec::new(),
+            separations: Vec::new(),
             residual: source.channels.as_ref().clone(),
             sibilance_regions: Vec::new(),
         };
@@ -175,6 +176,7 @@ pub fn analyze_percussive(
             fine_cents: 0.0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: (rms_peak * 2.5).clamp(0.25, 1.0),
@@ -197,8 +199,20 @@ pub fn analyze_percussive(
         }
     }
 
+    // Percussive algorithm: all consecutive separations start Hard, and can be switched to Soft.
+    let mut separations = Vec::with_capacity(blobs.len().saturating_sub(1));
+    for pair in blobs.windows(2) {
+        separations.push(NoteSeparation {
+            left_blob_id: pair[0].id,
+            right_blob_id: pair[1].id,
+            kind: SeparationKind::Hard,
+            can_be_soft: true,
+        });
+    }
+
     AnalysisResult {
         blobs,
+        separations,
         residual,
         sibilance_regions: Vec::new(),
     }

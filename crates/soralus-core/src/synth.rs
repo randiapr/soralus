@@ -1,6 +1,7 @@
 use crate::dsp::{ENVELOPE_BINS, MAX_HARMONICS, eval_envelope, hz_to_midi};
 use crate::model::{
     AlgorithmMode, HarmonicTrack, PitchCorrectionSettings, RenderBlob, RenderPlan, RenderRegion,
+    SoftTransition,
 };
 use crate::shared::AudioCommand;
 use std::f32::consts::TAU;
@@ -377,13 +378,18 @@ impl RenderEngine {
             AlgorithmMode::Melodic | AlgorithmMode::PolyphonicDna => {
                 for blob in &reg.blobs {
                     let shifted_start = blob.start_sample as i64 + blob.time_offset_samples;
-                    let shifted_end = shifted_start + blob.duration_samples as i64;
+                    let shifted_end = (blob.start_sample as i64
+                        + blob.duration_samples as i64
+                        + blob.end_offset_samples)
+                        .max(shifted_start + 256);
                     if pos_i < shifted_start || pos_i >= shifted_end {
                         continue;
                     }
-                    let local_pos = src_pos - shifted_start as f64;
+                    let eff_dur = (shifted_end - shifted_start) as f64;
+                    let orig_dur = blob.duration_samples.max(1) as f64;
+                    let local_pos = (src_pos - shifted_start as f64) * (orig_dur / eff_dur);
                     let edge_fade = blob.harmonic_track.as_ref().map_or_else(
-                        || boundary_fade(local_pos, blob.duration_samples as f64, 256.0),
+                        || boundary_fade(local_pos, orig_dur, 256.0),
                         |track| {
                             cola_blob_envelope(
                                 local_pos,
@@ -403,11 +409,33 @@ impl RenderEngine {
                         continue;
                     }
 
-                    let formant_ratio = blob.formant_ratio(settings.formant_shift_semitones);
-                    let manual_shift_st = blob.pitch_offset_semitones + blob.fine_cents / 100.0;
+                    let base_manual_shift_st =
+                        blob.pitch_offset_semitones + blob.fine_cents / 100.0;
+                    let half_win = blob
+                        .harmonic_track
+                        .as_ref()
+                        .map_or(0.0, |t| t.window_size as f64 * 0.5);
+                    let (eff_pitch_shift_st, eff_formant_st, eff_gain_linear) =
+                        apply_soft_transitions(
+                            local_pos,
+                            orig_dur,
+                            half_win,
+                            blob.soft_prev,
+                            blob.soft_next,
+                            base_manual_shift_st,
+                            blob.formant_shift_semitones,
+                            blob.gain_linear,
+                        );
+                    let formant_ratio = 2.0_f32.powf(
+                        (eff_formant_st + settings.formant_shift_semitones).clamp(-24.0, 24.0)
+                            / 12.0,
+                    );
 
                     let Some(track) = blob.harmonic_track.as_ref() else {
-                        let pitch_ratio = blob.pitch_ratio(settings.pitch_center);
+                        let center_correction = (blob.detected_midi.round() - blob.detected_midi)
+                            * settings.pitch_center;
+                        let pitch_ratio =
+                            2.0_f32.powf((eff_pitch_shift_st + center_correction) / 12.0);
                         let s = read_pitch_shifted_with_hann(
                             &self.hann,
                             src_ch,
@@ -415,14 +443,25 @@ impl RenderEngine {
                             local_pos,
                             pitch_ratio,
                         );
-                        out += s * blob.gain_linear * edge_fade;
+                        out += s * eff_gain_linear * edge_fade;
                         continue;
                     };
 
-                    let identity_harmonic = manual_shift_st.abs() < 1e-4
+                    // Whole-blob invariant: never switch between `orig_harmonic_channels` and the
+                    // phase-continuous oscillator bank mid-note, or a phase jump click occurs at the
+                    // transition boundary when an unedited note borders an edited soft-separated note.
+                    let identity_harmonic = base_manual_shift_st.abs() < 1e-4
                         && settings.pitch_center.abs() < 1e-4
-                        && (formant_ratio - 1.0).abs() < 1e-4
-                        && blob.time_offset_samples == 0;
+                        && (blob.formant_shift_semitones + settings.formant_shift_semitones).abs()
+                            < 1e-4
+                        && blob.time_offset_samples == 0
+                        && blob.end_offset_samples == 0
+                        && !blob_has_soft_neighbor_delta(
+                            blob,
+                            base_manual_shift_st,
+                            blob.formant_shift_semitones,
+                            blob.gain_linear,
+                        );
 
                     if identity_harmonic && !track.orig_harmonic_channels.is_empty() {
                         // Bit-transparent exact reconstruction path: residual + orig_harmonic == orig.
@@ -438,29 +477,49 @@ impl RenderEngine {
                             local_pos,
                             timeline_sample,
                             settings,
+                            eff_pitch_shift_st,
                             formant_ratio,
                         );
                         let ch_gain = stereo_pan_gain(pan, ch_idx, num_channels);
-                        out += mono_val * ch_gain * blob.gain_linear * edge_fade;
+                        out += mono_val * ch_gain * eff_gain_linear * edge_fade;
                     }
                 }
             }
             AlgorithmMode::Percussive => {
                 for blob in &reg.blobs {
                     let shifted_start = blob.start_sample as i64 + blob.time_offset_samples;
-                    let shifted_end = shifted_start + blob.duration_samples as i64;
+                    let shifted_end = (blob.start_sample as i64
+                        + blob.duration_samples as i64
+                        + blob.end_offset_samples)
+                        .max(shifted_start + 256);
                     if pos_i < shifted_start || pos_i >= shifted_end {
                         continue;
                     }
                     if blob.muted {
                         continue;
                     }
-                    let local_pos = src_pos - shifted_start as f64;
-                    let edge_fade = boundary_fade(local_pos, blob.duration_samples as f64, 32.0);
-                    let pitch_ratio = blob.pitch_ratio(settings.pitch_center);
+                    let eff_dur = (shifted_end - shifted_start) as f64;
+                    let orig_dur = blob.duration_samples.max(1) as f64;
+                    let local_pos = (src_pos - shifted_start as f64) * (orig_dur / eff_dur);
+                    let edge_fade = boundary_fade(local_pos, orig_dur, 32.0);
+                    let base_manual_shift_st =
+                        blob.pitch_offset_semitones + blob.fine_cents / 100.0;
+                    let (eff_pitch_shift_st, _eff_formant, eff_gain_linear) =
+                        apply_soft_transitions(
+                            local_pos,
+                            orig_dur,
+                            0.0,
+                            blob.soft_prev,
+                            blob.soft_next,
+                            base_manual_shift_st,
+                            blob.formant_shift_semitones,
+                            blob.gain_linear,
+                        );
+                    let center_correction =
+                        (blob.detected_midi.round() - blob.detected_midi) * settings.pitch_center;
+                    let pitch_ratio = 2.0_f32.powf((eff_pitch_shift_st + center_correction) / 12.0);
                     // Preserve sharp initial ~8ms attack transient verbatim before blending into pitch-shifted body.
-                    let attack_samples =
-                        (0.008 * reg.source_sample_rate).min(blob.duration_samples as f64 * 0.25);
+                    let attack_samples = (0.008 * reg.source_sample_rate).min(orig_dur * 0.25);
                     let raw = lerp_sample(src_ch, blob.start_sample as f64 + local_pos);
                     let sample = if (pitch_ratio - 1.0).abs() < 1e-4 || local_pos <= attack_samples
                     {
@@ -476,7 +535,7 @@ impl RenderEngine {
                         let blend = ((local_pos - attack_samples) / 64.0).clamp(0.0, 1.0) as f32;
                         raw * (1.0 - blend) + shifted * blend
                     };
-                    out += sample * blob.gain_linear * edge_fade;
+                    out += sample * eff_gain_linear * edge_fade;
                 }
             }
         }
@@ -496,6 +555,7 @@ impl RenderEngine {
         local_pos: f64,
         timeline_sample: i64,
         settings: PitchCorrectionSettings,
+        manual_shift_st: f32,
         formant_ratio: f32,
     ) -> (f32, f32) {
         let voice = &mut self.voice_pool[slot];
@@ -538,7 +598,6 @@ impl RenderEngine {
             fr1.f0_hz
         };
         let amount = settings.pitch_center.clamp(0.0, 1.0);
-        let manual_shift_st = blob.pitch_offset_semitones + blob.fine_cents / 100.0;
 
         let corr_st = if amount > 1e-4 && inst_f0 > 20.0 {
             let inst_midi = hz_to_midi(inst_f0);
@@ -682,9 +741,12 @@ impl RenderEngine {
                 fine_cents: 0.0,
                 formant_shift_semitones: 0.0,
                 time_offset_samples: 0,
+                end_offset_samples: 0,
                 gain_linear: voice.gain,
                 muted: false,
                 kind: crate::model::BlobKind::Percussive,
+                soft_prev: None,
+                soft_next: None,
                 harmonic_track: None,
             };
             read_pitch_shifted_with_hann(&self.hann, src_ch, &pseudo_blob, local, voice.pitch_ratio)
@@ -987,6 +1049,77 @@ fn cola_blob_envelope(local_pos: f64, num_frames: usize, win_size: usize, hop_si
     (cdf(u_hi) - cdf(u_lo)).clamp(0.0, 1.0) as f32
 }
 
+/// Whole-blob check: returns `true` when either soft-linked neighbor has a different
+/// pitch shift, formant shift, or gain than `blob`, requiring phase-continuous synthesis
+/// across the entire blob (never switching mid-blob to `orig_harmonic_channels`).
+#[inline]
+fn blob_has_soft_neighbor_delta(
+    blob: &RenderBlob,
+    self_pitch_st: f32,
+    self_formant_st: f32,
+    self_gain: f32,
+) -> bool {
+    let differs = |tr: SoftTransition| {
+        (tr.neighbor_pitch_shift_st - self_pitch_st).abs() > 1e-4
+            || (tr.neighbor_formant_shift_st - self_formant_st).abs() > 1e-4
+            || (tr.neighbor_gain_linear - self_gain).abs() > 1e-4
+    };
+    blob.soft_prev.is_some_and(differs) || blob.soft_next.is_some_and(differs)
+}
+
+/// Smoothly blend pitch, formant, and linear gain across soft-separated boundaries
+/// anchored at `half_win` (the 50% COLA crossfade midpoint for harmonic tracks, or `0` for
+/// percussive blobs). No transitions occur across hard separations (`None`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_soft_transitions(
+    local_pos: f64,
+    orig_dur: f64,
+    half_win: f64,
+    soft_prev: Option<SoftTransition>,
+    soft_next: Option<SoftTransition>,
+    self_pitch_st: f32,
+    self_formant_st: f32,
+    self_gain: f32,
+) -> (f32, f32, f32) {
+    let mut pitch = self_pitch_st;
+    let mut formant = self_formant_st;
+    let mut gain = self_gain;
+
+    if let Some(tr) = soft_prev {
+        let trans = f64::from(tr.transition_samples).max(1.0);
+        if local_pos < half_win + trans {
+            let w = if local_pos <= half_win {
+                0.5_f32
+            } else {
+                let u = ((local_pos - half_win) / trans).clamp(0.0, 1.0) as f32;
+                0.25 + 0.25 * (std::f32::consts::PI * u).cos()
+            };
+            pitch += (tr.neighbor_pitch_shift_st - self_pitch_st) * w;
+            formant += (tr.neighbor_formant_shift_st - self_formant_st) * w;
+            gain += (tr.neighbor_gain_linear - self_gain) * w;
+        }
+    }
+
+    let rem = orig_dur - local_pos;
+    if let Some(tr) = soft_next {
+        let trans = f64::from(tr.transition_samples).max(1.0);
+        if rem < half_win + trans {
+            let w = if rem <= half_win {
+                0.5_f32
+            } else {
+                let u = ((rem - half_win) / trans).clamp(0.0, 1.0) as f32;
+                0.25 + 0.25 * (std::f32::consts::PI * u).cos()
+            };
+            pitch += (tr.neighbor_pitch_shift_st - self_pitch_st) * w;
+            formant += (tr.neighbor_formant_shift_st - self_formant_st) * w;
+            gain += (tr.neighbor_gain_linear - self_gain) * w;
+        }
+    }
+
+    (pitch, formant, gain)
+}
+
 #[inline]
 fn boundary_fade(pos: f64, len: f64, ramp: f64) -> f32 {
     let r = ramp.min(len * 0.25).max(1.0);
@@ -1201,6 +1334,7 @@ mod tests {
                     fine_cents: 0.0,
                     formant_shift_semitones: 0.0,
                     time_offset_samples: 0,
+                    end_offset_samples: 0,
                     gain_db: 0.0,
                     muted: false,
                 },
@@ -1267,6 +1401,7 @@ mod tests {
                 fine_cents: 0.0,
                 formant_shift_semitones: 0.0,
                 time_offset_samples: 0,
+                end_offset_samples: 0,
                 gain_db: 0.0,
                 muted: false,
             },
@@ -1346,6 +1481,7 @@ mod tests {
                 fine_cents: 0.0,
                 formant_shift_semitones: 0.0,
                 time_offset_samples: 0,
+                end_offset_samples: 0,
                 gain_db: 0.0,
                 muted: true,
             },
@@ -1373,6 +1509,7 @@ mod tests {
                 fine_cents: 0.0,
                 formant_shift_semitones: 0.0,
                 time_offset_samples: 0,
+                end_offset_samples: 0,
                 gain_db: 0.0,
                 muted: false,
             },
@@ -1409,6 +1546,7 @@ mod tests {
             fine_cents: 0.0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: 0.5,
@@ -1909,6 +2047,7 @@ mod tests {
                 fine_cents: 0.0,
                 formant_shift_semitones: 0.0,
                 time_offset_samples: 0,
+                end_offset_samples: 0,
                 gain_db: 0.0,
                 muted: false,
             },
@@ -1922,6 +2061,112 @@ mod tests {
         assert!(
             out_max_diff < orig_max_diff * 1.8 + 0.03,
             "rendered legato transition has click/bip: out_max_diff={out_max_diff:.4} vs orig_max_diff={orig_max_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn soft_separation_blends_transitions_while_hard_separation_stays_independent() {
+        let tr = SoftTransition {
+            neighbor_pitch_shift_st: 4.0,
+            neighbor_formant_shift_st: 2.0,
+            neighbor_gain_linear: 0.5,
+            transition_samples: 1000.0,
+        };
+        // At the COLA boundary midpoint (`local_pos == half_win = 1024`), halfway between self (0,0,1.0) and neighbor (4,2,0.5).
+        let (p_soft, f_soft, g_soft) =
+            apply_soft_transitions(1024.0, 8000.0, 1024.0, Some(tr), None, 0.0, 0.0, 1.0);
+        assert!((p_soft - 2.0).abs() < 1e-4);
+        assert!((f_soft - 1.0).abs() < 1e-4);
+        assert!((g_soft - 0.75).abs() < 1e-4);
+
+        // Deep inside note: returns exact self values.
+        let (p_mid, f_mid, g_mid) =
+            apply_soft_transitions(4000.0, 8000.0, 1024.0, Some(tr), None, 0.0, 0.0, 1.0);
+        assert!(p_mid.abs() < 1e-5);
+        assert!(f_mid.abs() < 1e-5);
+        assert!((g_mid - 1.0).abs() < 1e-5);
+
+        // Across Hard separation (`None`): zero blending at boundary.
+        let (p_hard, f_hard, g_hard) =
+            apply_soft_transitions(1024.0, 8000.0, 1024.0, None, None, 0.0, 0.0, 1.0);
+        assert!(p_hard.abs() < 1e-5);
+        assert!(f_hard.abs() < 1e-5);
+        assert!((g_hard - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unedited_note_between_edited_soft_neighbors_has_zero_mid_note_phase_clicks() {
+        let sr = 44_100.0;
+        let seg = (sr * 0.30) as usize;
+        let len = seg * 3;
+        let mut samples = vec![0.0_f32; len];
+        let mut phase = 0.0_f64;
+        for (i, slot) in samples.iter_mut().enumerate() {
+            let hz = if i < seg {
+                220.0
+            } else if i < seg * 2 {
+                246.94 // B3
+            } else {
+                233.08 // A#3
+            };
+            phase += std::f64::consts::TAU * hz / sr;
+            let env = (i as f32 / 300.0).min(1.0) * ((len - i) as f32 / 300.0).min(1.0);
+            *slot = (0.55 * phase.sin() as f32 + 0.20 * (2.0 * phase).sin() as f32) * env;
+        }
+        let orig_max_diff = samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+
+        let mut src = AudioSourceData::new(99, "sandwich".into(), sr, vec![samples]);
+        let res = analyze_audio_source_full(
+            &src,
+            AnalysisConfig::for_algorithm(AlgorithmMode::Melodic),
+            |_| {},
+        );
+        apply_analysis_result(&mut src, AlgorithmMode::Melodic, res);
+        assert!(src.detected_blobs.len() >= 3);
+        let mut doc = build_single_source_doc(src);
+
+        // Edit note 0 (+0.5 st) and note 2 (-0.5 st), leaving middle note 1 UNEDITED with pitch_center=0.0!
+        let b0 = doc.sources[&99].detected_blobs[0].id;
+        let b2 = doc.sources[&99].detected_blobs[2].id;
+        let edits = &mut doc.modifications.get_mut(&99).unwrap().edits;
+        edits.insert(
+            b0,
+            NoteBlobEdit {
+                blob_id: b0,
+                pitch_offset_semitones: 0.5,
+                fine_cents: 0.0,
+                formant_shift_semitones: 0.0,
+                time_offset_samples: 0,
+                end_offset_samples: 0,
+                gain_db: 0.0,
+                muted: false,
+            },
+        );
+        edits.insert(
+            b2,
+            NoteBlobEdit {
+                blob_id: b2,
+                pitch_offset_semitones: -0.5,
+                fine_cents: 0.0,
+                formant_shift_semitones: 0.0,
+                time_offset_samples: 0,
+                end_offset_samples: 0,
+                gain_db: 0.0,
+                muted: false,
+            },
+        );
+
+        let rendered = render_document_mono(&doc, sr, len, 0.0, 0.0);
+        let out_max_diff = rendered
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            out_max_diff < orig_max_diff * 1.8 + 0.03,
+            "mid-note click detected on unedited note between edited soft neighbors: out_max_diff={out_max_diff:.4} vs orig_max_diff={orig_max_diff:.4}"
         );
     }
 }

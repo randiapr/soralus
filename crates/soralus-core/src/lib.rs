@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod dsp;
 pub mod io;
 pub mod model;
+pub mod separation;
 pub mod shared;
 pub mod synth;
 
@@ -19,9 +20,10 @@ pub use io::{AudioLoadError, load_audio_file};
 pub use model::{
     AlgorithmMode, AnalysisStatus, AraRoleSummary, AraStatusSnapshot, AudioModificationData,
     AudioModificationId, AudioSourceData, AudioSourceId, BlobKind, EditTool, HarmonicFrame,
-    HarmonicTrack, NoteBlob, NoteBlobEdit, NoteBlobId, PitchCorrectionSettings, PlaybackRegionData,
-    PlaybackRegionId, RenderBlob, RenderPlan, RenderRegion, SibilanceSpan, SoralusDocument,
-    TempoMap, TempoPoint, TimeSignaturePoint, VocalInputType, midi_to_note_name,
+    HarmonicTrack, NoteBlob, NoteBlobEdit, NoteBlobId, NoteSeparation, PitchCorrectionSettings,
+    PlaybackRegionData, PlaybackRegionId, RenderBlob, RenderPlan, RenderRegion, SeparationKind,
+    SibilanceSpan, SoftTransition, SoralusDocument, TempoMap, TempoPoint, TimeSignaturePoint,
+    VocalInputType, midi_to_note_name,
 };
 pub use shared::{
     AudioCommand, LoadingProgress, SoralusSharedState, TRANSFER_CHUNK_FRAMES, TransferChunk,

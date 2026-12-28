@@ -6,8 +6,10 @@
 //! (Logic Pro AU v2 + ARA 2, Pro Tools AAX + ARA 2, Cubase VST3 + ARA 2 Lower Zone,
 //! FL Studio VST3 Insert + Transfer Capture, and CLAP) via `truce-egui`.
 
+mod about;
 mod inspector;
 mod piano_roll;
+mod preferences;
 mod ruler;
 
 use egui::{Color32, RichText, Stroke, Vec2};
@@ -15,7 +17,9 @@ use soralus_core::{
     AlgorithmMode, AudioCommand, AudioModificationId, EditTool, LoadingProgress, NoteBlobId,
     SoralusSharedState, VocalInputType,
 };
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use truce_core::editor::{PluginContext, PluginContextReadF32};
 use truce_egui::EditorUi;
 use truce_egui::widgets::{level_meter, param_knob};
@@ -185,16 +189,30 @@ pub struct SoralusEditorUi {
     /// Most recently rendered piano-roll canvas dimensions (used by keyboard zoom & Fit).
     pub(crate) last_canvas_width: f32,
     pub(crate) last_canvas_height: f32,
-    /// Currently selected `(modification_id, blob_id)`.
+    /// Primary selected `(modification_id, blob_id)`.
     pub(crate) selected: Option<(AudioModificationId, NoteBlobId)>,
+    /// All currently selected `(modification_id, blob_id)` pairs (supports multi-note editing).
+    pub(crate) selected_blobs: BTreeSet<(AudioModificationId, NoteBlobId)>,
     /// Blob targeted by the most recent right-click context menu.
     pub(crate) context_blob: Option<(AudioModificationId, NoteBlobId)>,
     /// Active drag interaction state for smooth delta accumulation.
     pub(crate) drag_origin: Option<DragOrigin>,
+    /// Active horizontal drag state for moving one or more note separations.
+    pub(crate) sep_drag: Option<SeparationDragState>,
+    /// Active marquee box-selection anchor on empty canvas.
+    pub(crate) marquee_origin: Option<egui::Pos2>,
     /// Active playhead marker scrub state (pauses audio during drag, resumes on release).
     pub(crate) playhead_scrub: PlayheadScrubState,
     /// MIDI note currently pressed on the left piano keyboard gutter (if any).
     pub(crate) pressed_piano_key: Option<i32>,
+    /// Whether the `About Soralus` modal dialog is currently visible.
+    pub(crate) about_modal: about::AboutModalState,
+    /// Whether the `Preferences → Shortcuts` modal dialog is currently visible.
+    pub(crate) preferences_modal: preferences::PreferencesModalState,
+    /// Customizable keyboard shortcuts (initialized to studio defaults).
+    pub(crate) shortcuts: preferences::ShortcutPreferences,
+    /// Timestamp of last Note Separation shortcut press (to detect quick double-tap -> Separation Type).
+    last_sep_shortcut_at: Option<Instant>,
     /// Standalone BPM editor value.
     pub(crate) standalone_bpm: f64,
     /// Last async file-open error or status message.
@@ -218,9 +236,21 @@ pub(crate) struct DragOrigin {
     pub start_fine_cents: f32,
     pub start_formant_shift: f32,
     pub start_time_offset: i64,
+    pub start_end_offset: i64,
     pub start_gain_db: f32,
     pub start_muted: bool,
+    pub resize_right_edge: bool,
     pub start_pointer: egui::Pos2,
+}
+
+/// Active horizontal drag state for moving one or more note separations simultaneously.
+#[derive(Clone, Debug)]
+pub(crate) struct SeparationDragState {
+    pub mod_id: AudioModificationId,
+    pub sample_rate: f64,
+    pub start_pointer_x: f32,
+    /// `(left_blob_id, right_blob_id, initial_boundary_sample)` for every separation being moved.
+    pub targets: Vec<(NoteBlobId, NoteBlobId, usize)>,
 }
 
 impl Default for SoralusEditorUi {
@@ -250,10 +280,17 @@ impl SoralusEditorUi {
             last_canvas_width: 800.0,
             last_canvas_height: 360.0,
             selected: None,
+            selected_blobs: BTreeSet::new(),
             context_blob: None,
             drag_origin: None,
+            sep_drag: None,
+            marquee_origin: None,
             playhead_scrub: PlayheadScrubState::Idle,
             pressed_piano_key: None,
+            about_modal: about::AboutModalState::Closed,
+            preferences_modal: preferences::PreferencesModalState::Closed,
+            shortcuts: preferences::ShortcutPreferences::default(),
+            last_sep_shortcut_at: None,
             standalone_bpm: 120.0,
             status_banner: Arc::new(Mutex::new(None)),
             transfer_buf: TransferCaptureBuffer::default(),
@@ -293,6 +330,182 @@ impl SoralusEditorUi {
         }
     }
 
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_blobs.clear();
+    }
+
+    pub(crate) fn select_single(&mut self, item: (AudioModificationId, NoteBlobId)) {
+        self.selected_blobs.clear();
+        self.selected_blobs.insert(item);
+        self.selected = Some(item);
+    }
+
+    pub(crate) fn toggle_select(&mut self, item: (AudioModificationId, NoteBlobId)) {
+        if self.selected_blobs.contains(&item) {
+            self.selected_blobs.remove(&item);
+            if self.selected == Some(item) {
+                self.selected = self.selected_blobs.iter().next().copied();
+            }
+        } else {
+            self.selected_blobs.insert(item);
+            self.selected = Some(item);
+        }
+    }
+
+    pub(crate) fn select_many(
+        &mut self,
+        items: impl IntoIterator<Item = (AudioModificationId, NoteBlobId)>,
+    ) {
+        self.selected_blobs.clear();
+        self.selected = None;
+        for item in items {
+            if self.selected.is_none() {
+                self.selected = Some(item);
+            }
+            self.selected_blobs.insert(item);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_selected(&self, mod_id: AudioModificationId, blob_id: NoteBlobId) -> bool {
+        self.selected_blobs.contains(&(mod_id, blob_id)) || self.selected == Some((mod_id, blob_id))
+    }
+
+    #[must_use]
+    pub(crate) fn selected_ids_for_mod(&self, mod_id: AudioModificationId) -> Vec<NoteBlobId> {
+        let mut ids: Vec<NoteBlobId> = self
+            .selected_blobs
+            .iter()
+            .filter_map(|&(m, b)| (m == mod_id).then_some(b))
+            .collect();
+        if ids.is_empty()
+            && let Some((m, b)) = self.selected
+            && m == mod_id
+        {
+            ids.push(b);
+        }
+        ids
+    }
+
+    #[must_use]
+    pub(crate) fn selection_count(&self) -> usize {
+        if self.selected_blobs.is_empty() {
+            usize::from(self.selected.is_some())
+        } else {
+            self.selected_blobs.len()
+        }
+    }
+
+    /// Handle pressing the Note Separation Tool shortcut (`F6` by default):
+    /// first press selects `NoteSeparation`; pressing twice within 450 ms selects `SeparationType`.
+    pub(crate) fn trigger_note_separation_shortcut(&mut self, now: Instant) {
+        const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(450);
+        if self.tool == EditTool::NoteSeparation
+            && self
+                .last_sep_shortcut_at
+                .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_TAP_WINDOW)
+        {
+            self.tool = EditTool::SeparationType;
+            self.last_sep_shortcut_at = None;
+        } else {
+            self.tool = EditTool::NoteSeparation;
+            self.last_sep_shortcut_at = Some(now);
+        }
+    }
+
+    /// Execute the "Separate Note" command on selected notes (or `target_override`).
+    pub(crate) fn execute_separate_note(
+        &mut self,
+        shared: &SoralusSharedState,
+        target_override: Option<(AudioModificationId, NoteBlobId)>,
+    ) {
+        let target_mod = target_override
+            .map(|(m, _)| m)
+            .or_else(|| self.selected.map(|(m, _)| m));
+        let Some(mod_id) = target_mod else {
+            return;
+        };
+        let mut ids = self.selected_ids_for_mod(mod_id);
+        if ids.is_empty()
+            && let Some((m, b)) = target_override
+            && m == mod_id
+        {
+            ids.push(b);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let pairs = shared.auto_separate_notes(mod_id, &ids);
+        if pairs.is_empty() {
+            self.set_banner("Note too short to separate".to_owned());
+        } else {
+            let mut next_sel = Vec::with_capacity(pairs.len() * 2);
+            for (l, r) in &pairs {
+                next_sel.push((mod_id, *l));
+                next_sel.push((mod_id, *r));
+            }
+            self.select_many(next_sel);
+            self.set_banner(format!("Separated {} note(s)", pairs.len()));
+        }
+    }
+
+    /// Execute the "Separate Notes as Trills" command (Melodic mode only).
+    pub(crate) fn execute_separate_notes_as_trills(
+        &mut self,
+        shared: &SoralusSharedState,
+        target_override: Option<(AudioModificationId, NoteBlobId)>,
+    ) {
+        let target_mod = target_override
+            .map(|(m, _)| m)
+            .or_else(|| self.selected.map(|(m, _)| m));
+        let Some(mod_id) = target_mod else {
+            return;
+        };
+        let mut ids = self.selected_ids_for_mod(mod_id);
+        if ids.is_empty()
+            && let Some((m, b)) = target_override
+            && m == mod_id
+        {
+            ids.push(b);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        match shared.separate_notes_as_trills(mod_id, &ids) {
+            Ok(created) if !created.is_empty() => {
+                self.select_many(created.iter().map(|&b| (mod_id, b)));
+                self.set_banner(format!("Separated into {} trill segments", created.len()));
+            }
+            Ok(_) => {
+                self.set_banner(
+                    "Pitch curve fluctuations too subtle for trill separation".to_owned(),
+                );
+            }
+            Err(msg) => {
+                self.set_banner(msg.to_owned());
+            }
+        }
+    }
+
+    /// Execute the "Merge Notes" command on a single selected note (merging with its follower).
+    pub(crate) fn execute_merge_notes(
+        &mut self,
+        shared: &SoralusSharedState,
+        target_override: Option<(AudioModificationId, NoteBlobId)>,
+    ) {
+        if self.selection_count() > 1 {
+            return;
+        }
+        let Some((mod_id, blob_id)) = self.selected.or(target_override) else {
+            return;
+        };
+        if let Some(merged_id) = shared.merge_note_with_next(mod_id, blob_id) {
+            self.select_single((mod_id, merged_id));
+            self.set_banner("Merged note with following note".to_owned());
+        }
+    }
+
     pub(crate) fn spawn_algorithm_change(
         &mut self,
         shared: Arc<SoralusSharedState>,
@@ -301,7 +514,7 @@ impl SoralusEditorUi {
         if shared.is_loading() {
             return;
         }
-        self.selected = None;
+        self.clear_selection();
         let banner = Arc::clone(&self.status_banner);
         std::thread::spawn(move || {
             shared.set_algorithm_mode(algorithm);
@@ -319,7 +532,7 @@ impl SoralusEditorUi {
         if shared.is_loading() {
             return;
         }
-        self.selected = None;
+        self.clear_selection();
         let banner = Arc::clone(&self.status_banner);
         std::thread::spawn(move || {
             shared.set_input_type(input_type);
@@ -410,7 +623,7 @@ impl SoralusEditorUi {
             let start = self.transfer_buf.start_sample.unwrap_or(0);
             let sr = shared.sample_rate().max(1.0);
             if shared.finalize_transfer(channels, start, sr).is_some() {
-                self.selected = None;
+                self.clear_selection();
                 self.set_banner(format!(
                     "Transfer captured {:.2}s ({}, {})",
                     frames as f64 / sr,
@@ -468,21 +681,21 @@ impl SoralusEditorUi {
         shared: &SoralusSharedState,
         ara_connected: bool,
     ) {
-        truce_egui::claim_keys(
-            ctx,
-            &[
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::Equals,
-                egui::Key::Plus,
-                egui::Key::Minus,
-                egui::Key::F,
-                egui::Key::Num0,
-            ],
-        );
-        if self.selected.is_some() {
+        if self.about_modal.is_open() || self.preferences_modal.is_open() {
+            truce_egui::claim_keys(ctx, &[egui::Key::Escape]);
+            return;
+        }
+        let mut keys = self.shortcuts.claimed_keys();
+        keys.extend_from_slice(&[
+            egui::Key::Equals,
+            egui::Key::Plus,
+            egui::Key::Minus,
+            egui::Key::F,
+            egui::Key::Num0,
+            egui::Key::A,
+        ]);
+        truce_egui::claim_keys(ctx, &keys);
+        if self.selection_count() > 0 {
             truce_egui::claim_keys(
                 ctx,
                 &[
@@ -498,6 +711,7 @@ impl SoralusEditorUi {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_daw_shortcuts(
         &mut self,
         ui: &egui::Ui,
@@ -508,50 +722,118 @@ impl SoralusEditorUi {
     ) {
         self.claim_editor_keys(ui.ctx(), shared, ara_connected);
 
+        if self.about_modal.is_open() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.about_modal.close();
+            }
+            return;
+        }
+        if self.preferences_modal.is_open() {
+            if !self.preferences_modal.is_capturing()
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.preferences_modal.close();
+            }
+            return;
+        }
+
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
         let mut needs_repaint = false;
+        let mut run_separate_note = false;
+        let mut run_separate_trills = false;
+        let mut run_merge_notes = false;
+        let mut select_all = false;
+        let mut sep_shortcut_pressed = false;
+        let shortcuts = self.shortcuts.clone();
+
         ui.input(|i| {
-            if i.key_pressed(egui::Key::Num1) {
+            if shortcuts.tool_pitch.pressed(i) {
                 self.tool = EditTool::Pitch;
-            } else if i.key_pressed(egui::Key::Num2) {
+            } else if shortcuts.tool_timing.pressed(i) {
                 self.tool = EditTool::Timing;
-            } else if i.key_pressed(egui::Key::Num3) {
+            } else if shortcuts.tool_gain.pressed(i) {
                 self.tool = EditTool::Gain;
-            } else if i.key_pressed(egui::Key::Num4) {
+            } else if shortcuts.tool_formant.pressed(i) {
                 self.tool = EditTool::Formant;
+            } else if shortcuts.tool_separation_type.is_some_and(|b| b.pressed(i)) {
+                self.tool = EditTool::SeparationType;
+            } else if shortcuts.tool_note_separation.pressed(i)
+                || (i.key_pressed(egui::Key::Num5)
+                    && !i.modifiers.command
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift)
+            {
+                sep_shortcut_pressed = true;
+            } else if i.key_pressed(egui::Key::F6) && i.modifiers.shift {
+                self.tool = EditTool::SeparationType;
             }
 
-            if let Some((mod_id, blob_id)) = self.selected {
-                if i.key_pressed(egui::Key::M) {
-                    if let Some(mut blob) = shared.read_document(|doc| {
-                        doc.effective_blobs_for_modification(mod_id)
-                            .into_iter()
-                            .find(|b| b.id == blob_id)
-                    }) {
-                        blob.muted = !blob.muted;
-                        shared.upsert_blob_edit(mod_id, blob.to_edit());
+            if shortcuts.separate_note.is_some_and(|b| b.pressed(i)) {
+                run_separate_note = true;
+            }
+            if shortcuts
+                .separate_notes_as_trills
+                .is_some_and(|b| b.pressed(i))
+            {
+                run_separate_trills = true;
+            }
+            if shortcuts.merge_notes.is_some_and(|b| b.pressed(i)) {
+                run_merge_notes = true;
+            }
+
+            if i.key_pressed(egui::Key::A) && (i.modifiers.command || i.modifiers.ctrl) {
+                select_all = true;
+            }
+
+            let targets: Vec<(AudioModificationId, NoteBlobId)> = if self.selected_blobs.is_empty()
+            {
+                self.selected.into_iter().collect()
+            } else {
+                self.selected_blobs.iter().copied().collect()
+            };
+
+            if !targets.is_empty() {
+                if i.key_pressed(egui::Key::M) && !i.modifiers.any() {
+                    for &(mod_id, blob_id) in &targets {
+                        if let Some(mut blob) = shared.read_document(|doc| {
+                            doc.effective_blobs_for_modification(mod_id)
+                                .into_iter()
+                                .find(|b| b.id == blob_id)
+                        }) {
+                            blob.muted = !blob.muted;
+                            shared.upsert_blob_edit(mod_id, blob.to_edit());
+                        }
                     }
-                } else if i.key_pressed(egui::Key::S) {
-                    if let Some(mut blob) = shared.read_document(|doc| {
-                        doc.effective_blobs_for_modification(mod_id)
-                            .into_iter()
-                            .find(|b| b.id == blob_id)
-                    }) {
-                        blob.snap_to_nearest_semitone();
-                        shared.upsert_blob_edit(mod_id, blob.to_edit());
+                } else if i.key_pressed(egui::Key::S) && !i.modifiers.any() {
+                    for &(mod_id, blob_id) in &targets {
+                        if let Some(mut blob) = shared.read_document(|doc| {
+                            doc.effective_blobs_for_modification(mod_id)
+                                .into_iter()
+                                .find(|b| b.id == blob_id)
+                        }) {
+                            blob.snap_to_nearest_semitone();
+                            shared.upsert_blob_edit(mod_id, blob.to_edit());
+                        }
+                    }
+                    if let Some(&(mod_id, blob_id)) = targets.first() {
                         shared.audition_blob(mod_id, blob_id, pitch_center, global_formant);
                     }
                 } else if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-                    && let Some(mut blob) = shared.read_document(|doc| {
-                        doc.effective_blobs_for_modification(mod_id)
-                            .into_iter()
-                            .find(|b| b.id == blob_id)
-                    })
+                    && !i.modifiers.any()
                 {
-                    blob.reset_edits();
-                    shared.upsert_blob_edit(mod_id, blob.to_edit());
+                    for &(mod_id, blob_id) in &targets {
+                        if let Some(mut blob) = shared.read_document(|doc| {
+                            doc.effective_blobs_for_modification(mod_id)
+                                .into_iter()
+                                .find(|b| b.id == blob_id)
+                        }) {
+                            blob.reset_edits();
+                            shared.upsert_blob_edit(mod_id, blob.to_edit());
+                        }
+                    }
                 }
             }
 
@@ -585,11 +867,46 @@ impl SoralusEditorUi {
                 } else {
                     self.zoom_horizontal_at(0.78, center_x);
                 }
-            } else if i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::Num0) {
+            } else if (i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::Num0))
+                && !i.modifiers.command
+                && !i.modifiers.ctrl
+            {
                 let w = self.last_canvas_width;
                 self.fit_timeline_to_view(shared, w);
             }
         });
+
+        if sep_shortcut_pressed {
+            self.trigger_note_separation_shortcut(Instant::now());
+            needs_repaint = true;
+        }
+        if select_all {
+            let all_items = shared.read_document(|doc| {
+                let mut out = Vec::new();
+                for (&mod_id, m) in &doc.modifications {
+                    if let Some(src) = doc.sources.get(&m.source_id) {
+                        for b in &src.detected_blobs {
+                            out.push((mod_id, b.id));
+                        }
+                    }
+                }
+                out
+            });
+            self.select_many(all_items);
+            needs_repaint = true;
+        }
+        if run_separate_note {
+            self.execute_separate_note(shared, None);
+            needs_repaint = true;
+        }
+        if run_separate_trills {
+            self.execute_separate_notes_as_trills(shared, None);
+            needs_repaint = true;
+        }
+        if run_merge_notes {
+            self.execute_merge_notes(shared, None);
+            needs_repaint = true;
+        }
         if needs_repaint {
             ui.ctx().request_repaint();
         }
@@ -597,7 +914,7 @@ impl SoralusEditorUi {
 }
 
 /// Draw a crisp `HiDPI` 20×20 Soralus brand mark (obsidian tile + S pitch curve + amber/cyan blobs).
-fn draw_brand_icon(ui: &mut egui::Ui, size: f32) {
+pub(crate) fn draw_brand_icon(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let p = ui.painter_at(rect);
     p.rect(
@@ -748,8 +1065,8 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
             .show(ui, |ui| {
                 let inner_rect = ui.max_rect();
                 let total_w = inner_rect.width().max(0.0);
-                let compact_hdr = total_w < 1020.0;
-                let right_w = (if compact_hdr { 196.0_f32 } else { 320.0_f32 }).min(total_w * 0.44);
+                let compact_hdr = total_w < 1140.0;
+                let right_w = (if compact_hdr { 196.0_f32 } else { 308.0_f32 }).min(total_w * 0.44);
                 let gap = 8.0;
                 let left_w = (total_w - right_w - gap).max(0.0);
 
@@ -767,7 +1084,7 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                     |ui| {
                         ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
                         ui.spacing_mut().item_spacing =
-                            Vec2::new(if compact_hdr { 4.0 } else { 7.0 }, 2.0);
+                            Vec2::new(if compact_hdr { 4.0 } else { 5.0 }, 2.0);
 
                         draw_brand_icon(ui, if compact_hdr { 18.0 } else { 20.0 });
                         ui.label(
@@ -882,7 +1199,7 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                             if ui
                                 .add_enabled(
                                     !is_loading,
-                                    egui::Button::new(if compact_hdr {
+                                    egui::Button::new(if compact_hdr || total_w < 1240.0 {
                                         "Open"
                                     } else {
                                         "Open Vocal"
@@ -904,7 +1221,7 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                         .clicked()
                                     {
                                         shared.load_demo_melody();
-                                        self.selected = None;
+                                        self.clear_selection();
                                         ui.close();
                                     }
                                     if ui
@@ -915,7 +1232,7 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                         .clicked()
                                     {
                                         shared.load_demo_vocal_harmony();
-                                        self.selected = None;
+                                        self.clear_selection();
                                         ui.close();
                                     }
                                 });
@@ -980,6 +1297,30 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                 ui.close();
                             }
                         });
+
+                        if ui
+                            .add(
+                                egui::Button::new(if compact_hdr { "Prf" } else { "Prefs" })
+                                    .selected(self.preferences_modal.is_open()),
+                            )
+                            .on_hover_text("Preferences → Shortcuts (customize Editing & Note Separation keys)")
+                            .clicked()
+                        {
+                            self.about_modal.close();
+                            self.preferences_modal.toggle();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(if compact_hdr { "?" } else { "About" })
+                                    .selected(self.about_modal.is_open()),
+                            )
+                            .on_hover_text(format!("About Soralus v{}", env!("CARGO_PKG_VERSION")))
+                            .clicked()
+                        {
+                            self.preferences_modal.close();
+                            self.about_modal.toggle();
+                        }
 
                         ui.min_rect().right()
                     },
@@ -1104,7 +1445,7 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                 let master_w = MASTER_STRIP_WIDTH.min(total_w);
                 let divider_gap = MASTER_STRIP_GAP;
                 let left_w = (total_w - master_w - divider_gap).max(0.0);
-                let compact_tools = left_w < 360.0;
+                let compact_tools = left_w < 430.0;
 
                 let left_rect =
                     egui::Rect::from_min_size(inner_rect.min, Vec2::new(left_w, inner_h));
@@ -1170,6 +1511,67 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                                 .on_hover_text(
                                     "Formant tool (4) — shift per-note vocal tract resonance independently of pitch",
                                 );
+
+                                // Note Separation Tool + Separation Type sub-tool switcher (F6 / F6×2)
+                                let sep_active = matches!(
+                                    self.tool,
+                                    EditTool::NoteSeparation | EditTool::SeparationType
+                                );
+                                let sep_label = match (self.tool, compact_tools) {
+                                    (EditTool::SeparationType, true) => "Typ",
+                                    (EditTool::SeparationType, false) => "Sep Type",
+                                    (_, true) => "Sep",
+                                    (_, false) => "Separate",
+                                };
+                                let sep_tip = format!(
+                                    "Note Separation Tool ({}) — double-click inside note to split, drag separation to move, double-click separation to remove.\nPress {} twice quickly (or open ▾) for Separation Type Tool.",
+                                    self.shortcuts.binding_display(
+                                        preferences::ShortcutAction::ToolNoteSeparation
+                                    ),
+                                    self.shortcuts.binding_display(
+                                        preferences::ShortcutAction::ToolNoteSeparation
+                                    ),
+                                );
+                                if ui
+                                    .selectable_label(sep_active, sep_label)
+                                    .on_hover_text(sep_tip)
+                                    .clicked()
+                                {
+                                    self.tool = match self.tool {
+                                        EditTool::NoteSeparation => EditTool::SeparationType,
+                                        _ => EditTool::NoteSeparation,
+                                    };
+                                }
+                                ui.menu_button("▾", |ui| {
+                                    let sep_key = self.shortcuts.binding_display(
+                                        preferences::ShortcutAction::ToolNoteSeparation,
+                                    );
+                                    let type_key = self.shortcuts.binding_display(
+                                        preferences::ShortcutAction::ToolSeparationType,
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            self.tool == EditTool::NoteSeparation,
+                                            format!("Note Separation ({sep_key})"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.tool = EditTool::NoteSeparation;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.tool == EditTool::SeparationType,
+                                            format!("Separation Type ({type_key})"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.tool = EditTool::SeparationType;
+                                        ui.close();
+                                    }
+                                })
+                                .response
+                                .on_hover_text("Switch between Note Separation & Separation Type sub-tool");
                                 ui.min_rect().right()
                             },
                         );
@@ -1323,6 +1725,13 @@ impl<P: SoralusParamsBridge + 'static> EditorUi<P> for SoralusEditorUi {
                     draw_loading_overlay(ui, workspace_rect, progress);
                 }
             });
+
+        if self.about_modal.is_open() {
+            about::draw_about_modal(self, ui.ctx(), &ara);
+        }
+        if self.preferences_modal.is_open() {
+            preferences::draw_preferences_modal(self, ui.ctx());
+        }
     }
 }
 
@@ -1555,6 +1964,8 @@ mod tests {
         let daw_viewports = [
             ("min-protools-fl", MIN_EDITOR_SIZE),
             ("compact-wrapper", (960, 520)),
+            ("compact-threshold", (1140, 520)),
+            ("full-header-edge", (1160, 520)),
             ("cubase-logic-lower-zone", (1440, 380)),
             ("default-studio", DEFAULT_EDITOR_SIZE),
         ];
@@ -1605,7 +2016,163 @@ mod tests {
             run_headless_frame(&mut editor, &params, size);
             assert_no_overlap_or_clipping(&editor, &format!("{tag}-loading"));
             params.shared.clear_loading_progress();
+
+            // 6. About modal open over viewport
+            editor.about_modal = about::AboutModalState::Open;
+            run_headless_frame(&mut editor, &params, size);
+            assert_no_overlap_or_clipping(&editor, &format!("{tag}-about-open"));
+            editor.about_modal.close();
+
+            // 7. Note Separation Tool + multi-selection + Preferences modal open
+            editor.tool = EditTool::NoteSeparation;
+            editor.select_many([(mod_id, 1), (mod_id, 2)]);
+            run_headless_frame(&mut editor, &params, size);
+            assert_no_overlap_or_clipping(&editor, &format!("{tag}-sep-tool-multi-sel"));
+
+            editor.tool = EditTool::SeparationType;
+            editor.preferences_modal = preferences::PreferencesModalState::Open { capturing: None };
+            run_headless_frame(&mut editor, &params, size);
+            assert_no_overlap_or_clipping(&editor, &format!("{tag}-prefs-open"));
+            editor.preferences_modal.close();
+            editor.clear_selection();
         }
+    }
+
+    #[test]
+    fn f6_single_press_selects_note_separation_and_double_press_selects_separation_type() {
+        let mut editor = SoralusEditorUi::new();
+        assert_eq!(editor.tool, EditTool::Pitch);
+
+        let t0 = Instant::now();
+        editor.trigger_note_separation_shortcut(t0);
+        assert_eq!(editor.tool, EditTool::NoteSeparation);
+
+        // Second press within 450ms switches to Separation Type sub-tool.
+        editor.trigger_note_separation_shortcut(t0 + Duration::from_millis(180));
+        assert_eq!(editor.tool, EditTool::SeparationType);
+
+        // Pressing again returns to Note Separation Tool.
+        editor.trigger_note_separation_shortcut(t0 + Duration::from_millis(800));
+        assert_eq!(editor.tool, EditTool::NoteSeparation);
+    }
+
+    #[test]
+    fn preferences_modal_shortcuts_default_rebind_and_escape_close() {
+        let params = Arc::new(TestUiParams::new());
+        let mut editor = SoralusEditorUi::new();
+        assert_eq!(
+            editor
+                .shortcuts
+                .binding_display(preferences::ShortcutAction::ToolNoteSeparation),
+            "F6"
+        );
+        assert_eq!(
+            editor
+                .shortcuts
+                .binding_display(preferences::ShortcutAction::ToolSeparationType),
+            "F6×2"
+        );
+
+        editor.shortcuts.set_binding(
+            preferences::ShortcutAction::ToolSeparationType,
+            preferences::ShortcutBinding {
+                key: egui::Key::F7,
+                shift: false,
+                ctrl_or_cmd: false,
+                alt: false,
+            },
+        );
+        assert_eq!(
+            editor
+                .shortcuts
+                .binding_display(preferences::ShortcutAction::ToolSeparationType),
+            "F7"
+        );
+        editor.shortcuts = preferences::ShortcutPreferences::default();
+        assert_eq!(
+            editor
+                .shortcuts
+                .binding_display(preferences::ShortcutAction::ToolSeparationType),
+            "F6×2"
+        );
+
+        // Preferences modal closes on Escape and blocks tool shortcuts while open.
+        editor.preferences_modal = preferences::PreferencesModalState::Open { capturing: None };
+        let ctx = make_styled_context();
+        let plugin_ctx = PluginContext::new(Arc::new(DummyBridge), Arc::clone(&params));
+        let esc_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1180.0, 700.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(esc_input, |ui| {
+            editor.ui(ui, &plugin_ctx);
+        });
+        out.textures_delta.clear();
+        assert!(!editor.preferences_modal.is_open());
+    }
+
+    #[test]
+    fn about_modal_closes_on_escape_and_blocks_daw_shortcuts() {
+        let params = Arc::new(TestUiParams::new());
+        let mut editor = SoralusEditorUi::new();
+        editor.about_modal = about::AboutModalState::Open;
+        editor.tool = EditTool::Pitch;
+
+        let ctx = make_styled_context();
+        let plugin_ctx = PluginContext::new(Arc::new(DummyBridge), Arc::clone(&params));
+
+        // While About is open, pressing '2' should not switch edit tools.
+        let key_2_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1180.0, 700.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Num2,
+                physical_key: Some(egui::Key::Num2),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(key_2_input, |ui| {
+            editor.ui(ui, &plugin_ctx);
+        });
+        out.textures_delta.clear();
+        assert!(editor.about_modal.is_open());
+        assert_eq!(editor.tool, EditTool::Pitch);
+
+        // Pressing Escape closes the About modal.
+        let esc_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1180.0, 700.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+        let mut out = ctx.run_ui(esc_input, |ui| {
+            editor.ui(ui, &plugin_ctx);
+        });
+        out.textures_delta.clear();
+        assert!(!editor.about_modal.is_open());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::dsp::spectral::{
 use crate::dsp::{MAX_HARMONICS, MAX_POLYPHONY, midi_to_hz, mix_to_mono};
 use crate::model::{
     AlgorithmMode, AnalysisStatus, AudioSourceData, BlobKind, HarmonicFrame, HarmonicTrack,
-    NoteBlob, SibilanceSpan, VocalInputType,
+    NoteBlob, NoteSeparation, SeparationKind, SibilanceSpan, VocalInputType,
 };
 use std::sync::Arc;
 
@@ -86,6 +86,8 @@ impl AnalysisConfig {
 pub struct AnalysisResult {
     /// Detected editable note blobs (with attached harmonic & formant models when pitched).
     pub blobs: Vec<NoteBlob>,
+    /// Initial note separation boundaries between consecutive detected blobs.
+    pub separations: Vec<NoteSeparation>,
     /// Exact unpitched / sibilant / noise residual per channel (`orig - sum_n orig_harmonics`).
     pub residual: Vec<Vec<f32>>,
     /// Detected sibilance/unpitched spans for UI visualization & diagnostics.
@@ -99,7 +101,9 @@ pub fn apply_analysis_result(
     result: AnalysisResult,
 ) {
     source.algorithm = algorithm;
+    source.next_blob_id = result.blobs.iter().map(|b| b.id).max().unwrap_or(0) + 1;
     source.detected_blobs = result.blobs;
+    source.separations = result.separations;
     source.residual = Arc::new(result.residual);
     source.sibilance_regions = result.sibilance_regions;
     source.analysis_status = AnalysisStatus::Ready;
@@ -144,6 +148,7 @@ fn analyze_melodic(
         on_progress(1.0);
         return AnalysisResult {
             blobs: Vec::new(),
+            separations: Vec::new(),
             residual: source.channels.as_ref().clone(),
             sibilance_regions: Vec::new(),
         };
@@ -157,6 +162,7 @@ fn analyze_melodic(
         on_progress(1.0);
         return AnalysisResult {
             blobs: Vec::new(),
+            separations: Vec::new(),
             residual: source.channels.as_ref().clone(),
             sibilance_regions: Vec::new(),
         };
@@ -231,6 +237,8 @@ fn analyze_melodic(
     let mut total_harmonics = vec![vec![0.0_f32; total_samples]; num_channels];
     let num_segments = segments.len().max(1);
     let mut blobs = Vec::with_capacity(segments.len());
+    let mut separations = Vec::new();
+    let mut prev_emitted: Option<(u64, usize)> = None;
 
     for (seg_idx, (start_frame, end_frame)) in segments.into_iter().enumerate() {
         let frame_count = end_frame - start_frame + 1;
@@ -331,8 +339,21 @@ fn analyze_melodic(
             orig_harmonic_channels,
         });
 
+        let blob_id = (seg_idx + 1) as u64;
+        if let Some((prev_id, prev_end_frame)) = prev_emitted
+            && start_frame <= prev_end_frame + 1
+        {
+            separations.push(NoteSeparation {
+                left_blob_id: prev_id,
+                right_blob_id: blob_id,
+                kind: SeparationKind::Soft,
+                can_be_soft: true,
+            });
+        }
+        prev_emitted = Some((blob_id, end_frame));
+
         blobs.push(NoteBlob {
-            id: (seg_idx + 1) as u64,
+            id: blob_id,
             source_id: source.id,
             start_sample,
             duration_samples,
@@ -341,6 +362,7 @@ fn analyze_melodic(
             fine_cents: 0.0,
             formant_shift_semitones: 0.0,
             time_offset_samples: 0,
+            end_offset_samples: 0,
             gain_db: 0.0,
             muted: false,
             rms_level: (rms_peak * 2.5).clamp(0.15, 1.0),
@@ -371,6 +393,7 @@ fn analyze_melodic(
 
     AnalysisResult {
         blobs,
+        separations,
         residual,
         sibilance_regions,
     }
