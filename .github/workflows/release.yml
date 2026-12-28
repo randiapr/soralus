@@ -131,8 +131,12 @@ jobs:
           $os = "${{ matrix.artifact_os }}"
           New-Item -ItemType Directory -Force -Path dist, stage\plugins | Out-Null
 
-          Get-ChildItem -Path target\bundles -Include *.vst3, *.clap -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item -Recurse -Force $_.FullName stage\plugins\
+          $bundles = Get-ChildItem -Path target\bundles | Where-Object { $_.Extension -in '.vst3', '.clap' }
+          if (-not $bundles) {
+            throw "No VST3 or CLAP bundles found in target\bundles"
+          }
+          foreach ($bundle in $bundles) {
+            Copy-Item -Recurse -Force $bundle.FullName stage\plugins\
           }
           Compress-Archive -Path stage\plugins\* -DestinationPath "dist\soralus-$tag-$os-plugins.zip" -Force
           Compress-Archive -Path target\release\soralus-standalone.exe -DestinationPath "dist\soralus-$tag-$os-standalone.zip" -Force
