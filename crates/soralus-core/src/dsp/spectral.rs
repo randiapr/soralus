@@ -368,24 +368,21 @@ pub fn synthesize_exact_harmonic_blob(
     let synth_win = hann_window(window_size);
     let half = window_size / 2;
     let nyquist_limit = sample_rate * 0.45;
-    let mut norm = vec![0.0_f32; duration_samples];
+    // Constant interior COLA gain for Hann windows overlapping by `hop_size`:
+    // dividing by this constant instead of per-sample `norm[i]` ensures each blob
+    // tapers C^1-smoothly from 0 -> 1 at onset and 1 -> 0 at offset (zero 1-sample
+    // cliffs in the residual) AND ensures adjacent overlapping blobs partition unity
+    // identically (sum == 1.0, zero double-subtraction in the residual).
+    let cola_gain = (window_size as f32) / (2.0 * hop_size.max(1) as f32);
+    let inv_cola = 1.0 / cola_gain.max(1e-4);
 
     for (frame_idx, (&f0, ch_partials)) in f0_per_frame.iter().zip(per_ch_frames.iter()).enumerate()
     {
-        let frame_origin = frame_idx * hop_size;
-        let center_offset = half as isize;
-        // Accumulate COLA normalization across all samples covered by this frame.
-        for (w_i, &w) in synth_win.iter().enumerate() {
-            let dst = frame_origin + w_i;
-            if dst >= duration_samples {
-                break;
-            }
-            norm[dst] += w;
-        }
-
         if f0 <= 20.0 {
             continue;
         }
+        let frame_origin = frame_idx * hop_size;
+        let center_offset = half as isize;
 
         for ch in 0..ch_count {
             let partials = &ch_partials[ch.min(ch_partials.len() - 1)];
@@ -413,13 +410,9 @@ pub fn synthesize_exact_harmonic_blob(
         }
     }
 
-    for i in 0..duration_samples {
-        let denom = norm[i];
-        if denom > 1e-4 {
-            let inv = 1.0 / denom;
-            for ch in &mut out {
-                ch[i] *= inv;
-            }
+    for ch in &mut out {
+        for s in ch {
+            *s *= inv_cola;
         }
     }
     out

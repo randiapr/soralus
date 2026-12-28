@@ -117,7 +117,7 @@ dependencies = [
  "crossbeam-queue",
  "parking_lot",
  "quick-xml",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -597,7 +597,7 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "type-map",
  "web-time",
  "wgpu",
@@ -890,7 +890,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "windows 0.62.2",
 ]
 
@@ -1281,7 +1281,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "unicode-ident",
 ]
 
@@ -1294,7 +1294,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2032,7 +2032,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "soralus-ara"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ara2-bridge",
  "log",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "soralus-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-queue",
  "hound",
@@ -2296,12 +2296,12 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "soralus-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hound",
  "log",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "soralus-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "egui",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "soralus-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "log",
@@ -2542,11 +2542,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -2562,13 +2562,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -2605,9 +2606,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -3097,7 +3098,7 @@ dependencies = [
  "log",
  "peniko",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3322,7 +3323,7 @@ dependencies = [
  "raw-window-handle 0.6.2",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
@@ -3403,7 +3404,7 @@ dependencies = [
  "renderdoc-sys",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",

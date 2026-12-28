@@ -60,6 +60,27 @@ pub enum AudioCommand {
         formant_ratio: f32,
         gain: f32,
     },
+    AuditionPianoKey {
+        midi_note: u8,
+    },
+    StopPianoKey,
+}
+
+/// Live progress snapshot for background file decoding and vocal analysis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadingProgress {
+    /// Human-readable status label (e.g., `"Analyzing my voice.wav"`).
+    pub label: String,
+    /// Completion fraction in `0.0..=1.0`.
+    pub fraction: f32,
+}
+
+struct LoadingGuard<'a>(&'a SoralusSharedState);
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_loading_progress();
+    }
 }
 
 /// Serializable state payload for DAW/ARA archive persistence.
@@ -108,6 +129,8 @@ pub struct SoralusSharedState {
     last_synced_revision: AtomicU64,
     /// Monotonic local source/mod/region ID allocator for standalone/transfer imports.
     next_local_id: AtomicU64,
+    /// Active background loading / analysis progress (read by UI for progress bar).
+    loading_progress: RwLock<Option<LoadingProgress>>,
 }
 
 impl Default for SoralusSharedState {
@@ -136,6 +159,7 @@ impl SoralusSharedState {
             revision: RwLock::new(Arc::new(AtomicU64::new(1))),
             last_synced_revision: AtomicU64::new(0),
             next_local_id: AtomicU64::new(1),
+            loading_progress: RwLock::new(None),
         }
     }
 
@@ -243,6 +267,15 @@ impl SoralusSharedState {
     /// Enqueue a UI command for the audio thread (wait-free).
     pub fn send_audio_command(&self, cmd: AudioCommand) {
         let _ = self.audio_commands.force_push(cmd);
+    }
+
+    /// Seek the local playback cursor immediately: updates the shared playhead
+    /// position for instant UI feedback and sends `AudioCommand::StandaloneSeek`
+    /// to the real-time audio thread.
+    pub fn seek_playhead(&self, sample: i64) {
+        let clamped = sample.max(0);
+        self.playhead_samples.store(clamped, Ordering::Relaxed);
+        self.send_audio_command(AudioCommand::StandaloneSeek(clamped));
     }
 
     /// Drain one pending UI command on the audio thread (wait-free).
@@ -375,6 +408,45 @@ impl SoralusSharedState {
         self.rev_arc().load(Ordering::Acquire)
     }
 
+    /// Update the active background loading / analysis progress indicator.
+    pub fn set_loading_progress(&self, label: impl Into<String>, fraction: f32) {
+        let mut guard = self
+            .loading_progress
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(LoadingProgress {
+            label: label.into(),
+            fraction: fraction.clamp(0.0, 1.0),
+        });
+    }
+
+    /// Clear the active loading / analysis progress indicator.
+    pub fn clear_loading_progress(&self) {
+        let mut guard = self
+            .loading_progress
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    /// Snapshot the current background loading / analysis progress, if any.
+    #[must_use]
+    pub fn loading_progress(&self) -> Option<LoadingProgress> {
+        self.loading_progress
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// True while a background file load or re-analysis pass is running.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        self.loading_progress
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     pub fn set_ara_status(&self, status: AraStatusSnapshot) {
         let status_arc = self.status_arc();
         let mut guard = status_arc
@@ -436,11 +508,26 @@ impl SoralusSharedState {
                 .map(|(&id, src)| (id, src.clone()))
                 .collect()
         });
+        if snapshots.is_empty() {
+            return;
+        }
 
+        let _guard = LoadingGuard(self);
+        let label = format!(
+            "Analyzing ({}, {})…",
+            algorithm.short_label(),
+            input_type.label()
+        );
+        self.set_loading_progress(&label, 0.02);
+
+        let total = snapshots.len().max(1) as f32;
         let mut analyzed = Vec::with_capacity(snapshots.len());
         let cfg = AnalysisConfig::for_vocal(algorithm, input_type);
-        for (id, src) in snapshots {
-            let res = analyze_audio_source_full(&src, cfg, |_| {});
+        for (idx, (id, src)) in snapshots.into_iter().enumerate() {
+            let base = idx as f32 / total;
+            let res = analyze_audio_source_full(&src, cfg, |p| {
+                self.set_loading_progress(&label, (base + p / total).clamp(0.02, 0.98));
+            });
             analyzed.push((id, res));
         }
 
@@ -487,6 +574,10 @@ impl SoralusSharedState {
         algorithm: AlgorithmMode,
         input_type: VocalInputType,
     ) -> Result<AudioSourceId, AudioLoadError> {
+        let _guard = LoadingGuard(self);
+        let file_label = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
+        self.set_loading_progress(format!("Decoding {file_label}…"), 0.05);
+
         let id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
         let mut source = load_audio_file(path, id)?;
         source.input_type = input_type;
@@ -494,11 +585,16 @@ impl SoralusSharedState {
         let name = source.name.clone();
         source.analysis_status = AnalysisStatus::Analyzing(0.0);
 
+        let analyze_label = format!("Analyzing {name}…");
+        self.set_loading_progress(&analyze_label, 0.10);
         let result = analyze_audio_source_full(
             &source,
             AnalysisConfig::for_vocal(algorithm, input_type),
-            |_| {},
+            |p| {
+                self.set_loading_progress(&analyze_label, 0.10 + p.clamp(0.0, 1.0) * 0.88);
+            },
         );
+        self.set_loading_progress(format!("Finalizing {name}…"), 0.99);
         apply_analysis_result(&mut source, algorithm, result);
 
         self.write_document(|doc| {
@@ -528,7 +624,8 @@ impl SoralusSharedState {
             );
         });
 
-        self.send_audio_command(AudioCommand::StandaloneSeek(0));
+        self.send_audio_command(AudioCommand::StandaloneStop);
+        self.seek_playhead(0);
         Ok(id)
     }
 
@@ -612,7 +709,8 @@ impl SoralusSharedState {
                 },
             );
         });
-        self.send_audio_command(AudioCommand::StandaloneSeek(0));
+        self.send_audio_command(AudioCommand::StandaloneStop);
+        self.seek_playhead(0);
     }
 
     /// Install a synthetic 3-part vocal harmony trio (Baritone C3, Tenor G3, Alto E4 with
@@ -704,7 +802,8 @@ impl SoralusSharedState {
                 },
             );
         });
-        self.send_audio_command(AudioCommand::StandaloneSeek(0));
+        self.send_audio_command(AudioCommand::StandaloneStop);
+        self.seek_playhead(0);
     }
 
     /// Update standalone tempo/meter cleanly.
@@ -740,6 +839,18 @@ impl SoralusSharedState {
                 m.edits.clear();
             }
         });
+    }
+
+    /// Trigger a short piano reference tone for `midi_note` (0..=127) when clicking the piano keyboard.
+    pub fn audition_piano_key(&self, midi_note: u8) {
+        self.send_audio_command(AudioCommand::AuditionPianoKey {
+            midi_note: midi_note.min(127),
+        });
+    }
+
+    /// Smoothly release any active piano keyboard preview tone.
+    pub fn stop_piano_key(&self) {
+        self.send_audio_command(AudioCommand::StopPianoKey);
     }
 
     /// Trigger a short audio audition of a specific blob reflecting pitch center and global formant shift.

@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **All-in-One Native Installers (`.dmg` & `.exe`)**
+  - Replaced separate `*-plugins.zip` and `*-standalone.zip` release archives with unified installers (`soralus-<tag>-macos-arm64.dmg` containing a multi-component macOS `Install Soralus.pkg`, and `soralus-<tag>-windows-x86_64.exe` built via Inno Setup) bundling the desktop app and all DAW plugins with selectable components.
+- **Interactive Editor Ergonomics (`soralus-ui` & `soralus-core`)**
+  - Real-time piano keyboard auditioning on click and vertical glissando drag with a zero-allocation 4-harmonic reference tone and live key highlighting.
+  - Centered floating loading & vocal-analysis progress bar overlay (plus inspector status readout) with background thread re-analysis when switching Vocal Mode or Input Type.
+  - `Enter` shortcut (Return-to-Zero) to jump the playhead cursor and timeline scroll back to `0:00`, and `truce_egui::claim_keys` registration so all editor shortcuts work reliably in desktop and plugin windows.
+
+### Changed
+
+- **Bright Daylight Piano-Roll & Timeline Theme (`soralus-ui`)**
+  - Switched the piano-roll lanes, top ruler, and bottom overview strip to a high-contrast bright studio palette with dark blob borders, clipped labels, crisp grid lines, and legible sibilance bands.
+- **Package Identifiers, Binary Naming & Dependencies**
+  - Migrated reverse-DNS bundle, installer, `truce.toml` vendor, and ARA 2 identifiers to `com.apraware.soralus`.
+  - Renamed the desktop app binary target from `soralus-standalone` to `soralus` and removed confusing "standalone" labels from installers and release notes.
+  - Upgraded `thiserror` (`2.0.24` → `2.0.27`) and `tokio` (`1.55.0` → `1.55.1`).
+
+### Fixed
+
+- **Click-Free Legato Pitch-Shifting (`soralus-core`)**
+  - Eliminated boundary "bip/cut" clicks on edited vocal blobs by switching `synthesize_exact_harmonic_blob` to constant Hann COLA gain normalization, extending blob support to full COLA width, pairing harmonic resynthesis with the exact complementary `cola_blob_envelope()`, and guarding formant interpolation against dropout frames.
+- **Playhead Seeking, Scrubbing & Desktop Transport (`soralus-plugin`, `soralus-core`, `soralus-ui`)**
+  - Fixed `truce-standalone`'s `Space` transport overriding seekable local playback in the desktop app, preventing playhead marker adjustments from being ignored.
+  - Reset stale loop bounds on file switch / sample-rate change, paused playback smoothly while scrubbing the playhead marker, and enabled dragging the playhead line directly on the piano-roll canvas.
+- **Snap Pitch Dragging & Voice Pool Safety (`soralus-ui`, `soralus-core`)**
+  - Fixed `Snap` pitch dragging to snap absolute MIDI pitch (`+0¢`) so off-pitch detected notes sit centered inside their semitone lanes instead of crossing horizontal grid lines.
+  - Fixed an `i64` subtraction overflow in `RenderEngine::acquire_voice_slot` after seeking/stopping an active harmonic voice.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -53,5 +84,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`soralus-mcp`**
   - Model Context Protocol (MCP) stdio server (`rmcp`) exposing audio loading/analysis, note-blob listing and editing, scale auto-tune, transposition, tempo-grid timing quantization, JSON edit import/export, and offline 32-bit float WAV rendering.
 
+[0.3.0]: https://github.com/randiapr/soralus/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/randiapr/soralus/releases/tag/v0.2.0
 [0.1.0]: https://github.com/randiapr/soralus/releases/tag/v0.1.0

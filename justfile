@@ -48,7 +48,7 @@ ci: fmt-check clippy test build-all
 
 # Launch Soralus standalone desktop app (egui + cpal)
 run-standalone:
-    cargo run -p soralus-plugin --features standalone --bin soralus-standalone
+    cargo run -p soralus-plugin --features standalone --bin soralus
 
 # Launch Soralus AI-enabled MCP server over stdio
 run-mcp:
@@ -58,7 +58,7 @@ run-mcp:
 
 # Build standalone binary
 build-standalone:
-    cargo build -p soralus-plugin --features standalone --bin soralus-standalone
+    cargo build -p soralus-plugin --features standalone --bin soralus
 
 # Build VST3 (+ ARA 2 COM proxy) cdylib
 build-vst3:

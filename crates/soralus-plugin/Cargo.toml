@@ -10,7 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
-name = "soralus-standalone"
+name = "soralus"
 path = "src/main.rs"
 required-features = ["standalone"]
 

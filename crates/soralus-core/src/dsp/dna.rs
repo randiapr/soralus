@@ -229,7 +229,7 @@ pub fn analyze_polyphonic_dna(
         }
         let detected_midi = compute_musical_pitch_center(&voice.pitches);
         let start_sample = voice.start_frame * DNA_HOP_SIZE;
-        let raw_dur = voice.f0s.len() * DNA_HOP_SIZE + DNA_FFT_SIZE / 2;
+        let raw_dur = voice.f0s.len() * DNA_HOP_SIZE + DNA_FFT_SIZE;
         let duration_samples = raw_dur
             .min(total_samples.saturating_sub(start_sample))
             .max(DNA_HOP_SIZE);

@@ -215,7 +215,8 @@ fn analyze_melodic(
         }
 
         if frame_idx % 32 == 0 || frame_idx + 1 == num_frames {
-            on_progress(((frame_idx + 1) as f32 / num_frames.max(1) as f32).clamp(0.0, 1.0));
+            let p = ((frame_idx + 1) as f32 / num_frames.max(1) as f32).clamp(0.0, 1.0);
+            on_progress(p * 0.55);
         }
     }
 
@@ -228,6 +229,7 @@ fn analyze_melodic(
     let segments = segment_melodic_frames(&frame_pitch, config.note_split_semitones, min_frames);
 
     let mut total_harmonics = vec![vec![0.0_f32; total_samples]; num_channels];
+    let num_segments = segments.len().max(1);
     let mut blobs = Vec::with_capacity(segments.len());
 
     for (seg_idx, (start_frame, end_frame)) in segments.into_iter().enumerate() {
@@ -292,7 +294,8 @@ fn analyze_melodic(
 
         let detected_midi = compute_musical_pitch_center(&pitch_samples);
         let start_sample = start_frame * hop_size;
-        let raw_dur = frame_count * hop_size + win_size / 2;
+        // Full COLA Hann support so onset & offset taper smoothly to 0 and adjacent blobs partition unity.
+        let raw_dur = frame_count * hop_size + win_size;
         let duration_samples = raw_dur
             .min(total_samples.saturating_sub(start_sample))
             .max(hop_size);
@@ -346,7 +349,12 @@ fn analyze_melodic(
             pitch_contour: contour,
             harmonic_track: Some(track),
         });
+
+        let seg_frac = (seg_idx + 1) as f32 / num_segments as f32;
+        on_progress((0.55 + seg_frac * 0.43).clamp(0.0, 0.98));
     }
+
+    on_progress(1.0);
 
     // Exact residual: r[ch](t) = orig[ch](t) - sum_n h_n[ch](t).
     let mut residual = vec![vec![0.0_f32; total_samples]; num_channels];

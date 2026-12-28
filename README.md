@@ -13,7 +13,7 @@ Runs **Standalone** or inside DAWs (**AU v2**, **VST3**, **AAX**, and **CLAP**) 
 - [`crates/soralus-core`](crates/soralus-core): Host-agnostic document model, tempo map, YIN pitch/onset note-blob analyzer, lock-free granular pitch-shift renderer, and standalone audio file decoder (`symphonia`).
 - [`crates/soralus-ara`](crates/soralus-ara): Pure-Rust ARA 2.3 factory, document controller, off-thread `HostAudioReader` / `HostContentReader`, extension binding (`PlaybackRenderer`, `EditorRenderer`, `EditorView`), and `ara2-bridge-testkit` conformance tests.
 - [`crates/soralus-ui`](crates/soralus-ui): Resizable `egui 0.37` piano-roll note-blob editor, beat/tempo ruler, transport/file toolbar, blob inspector, and ARA 2 status HUD.
-- [`crates/soralus-plugin`](crates/soralus-plugin): Multi-format plugin (`cdylib`/`staticlib`) and `soralus-standalone` binary built on `truce`.
+- [`crates/soralus-plugin`](crates/soralus-plugin): Multi-format plugin (`cdylib`/`staticlib`) and `soralus` desktop app binary built on `truce`.
 - [`crates/soralus-mcp`](crates/soralus-mcp): AI-enabled Model Context Protocol (MCP) server (`rmcp`) exposing audio analysis, scale auto-tune, timing quantization, note-blob editing, and offline WAV rendering over stdio.
 
 ## Quick Start
@@ -22,8 +22,8 @@ Runs **Standalone** or inside DAWs (**AU v2**, **VST3**, **AAX**, and **CLAP**) 
 # Run all unit, DSP, ARA 2 conformance, and plugin tests
 cargo test --workspace
 
-# Run standalone app (macOS)
-cargo run -p soralus-plugin --features standalone --bin soralus-standalone
+# Run desktop app (macOS)
+cargo run -p soralus-plugin --features standalone --bin soralus
 
 # Build individual plugin format cdylibs
 cargo build -p soralus-plugin --features vst3

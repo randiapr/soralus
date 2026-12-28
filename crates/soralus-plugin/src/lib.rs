@@ -8,7 +8,25 @@ use soralus_ui::{
 };
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use truce::prelude::*;
+
+static DESKTOP_APP_HOST: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as running inside the Soralus desktop app (`truce-standalone`).
+///
+/// `truce-standalone` intercepts `Space` and toggles `context.transport.playing`,
+/// but its transport clock has no seekable timeline. When enabled, edges on
+/// `context.transport.playing` toggle Soralus's own seekable transport instead of
+/// overriding the playhead with the unseekable host clock.
+pub fn set_desktop_app_host(enabled: bool) {
+    DESKTOP_APP_HOST.store(enabled, Ordering::Release);
+}
+
+#[must_use]
+fn is_desktop_app_host() -> bool {
+    DESKTOP_APP_HOST.load(Ordering::Acquire)
+}
 use truce_egui::{EditorUi, EguiEditor};
 use truce_font::JETBRAINS_MONO;
 
@@ -133,6 +151,7 @@ pub struct SoralusDspState {
     engine: RenderEngine,
     sample_rate: f64,
     transfer_chunk: TransferChunk,
+    prev_host_transport_playing: bool,
 }
 
 /// Plugin descriptor implementing `truce`'s `PluginLogic`.
@@ -150,6 +169,7 @@ impl PluginLogic for SoralusPlugin {
             engine: RenderEngine::new(44_100.0),
             sample_rate: 44_100.0,
             transfer_chunk: TransferChunk::default(),
+            prev_host_transport_playing: false,
         }
     }
 
@@ -192,7 +212,17 @@ impl PluginLogic for SoralusPlugin {
         }
 
         let transport = context.transport;
-        let daw_playing = transport.playing;
+        let desktop_host = is_desktop_app_host();
+        if desktop_host && transport.playing != state.prev_host_transport_playing {
+            state.prev_host_transport_playing = transport.playing;
+            let cmd = if state.engine.standalone_playing() {
+                soralus_core::AudioCommand::StandaloneStop
+            } else {
+                soralus_core::AudioCommand::StandalonePlay
+            };
+            state.engine.apply_command(cmd);
+        }
+        let daw_playing = !desktop_host && transport.playing;
         let daw_pos = transport.position_samples;
         let transfer_armed = params.shared.is_transfer_armed();
 
@@ -800,5 +830,85 @@ mod tests {
             );
             assert!(!bind.out_extension.is_null());
         }
+    }
+
+    #[test]
+    fn desktop_app_host_honors_seek_and_stop_when_shell_transport_is_playing() {
+        let params = SoralusParams::new();
+        params.shared.load_demo_melody();
+
+        let mut state = SoralusPlugin::init(&params, &InitContext::new(None));
+        let sr = 48_000.0;
+        SoralusPlugin::reset(&mut state, &params, &AudioConfig::new(sr, 256));
+
+        set_desktop_app_host(true);
+
+        let in_l = [0.0_f32; 128];
+        let in_r = [0.0_f32; 128];
+        let mut out_l = [0.0_f32; 128];
+        let mut out_r = [0.0_f32; 128];
+        let events = EventList::with_capacity(0);
+        let mut out_events = EventList::with_capacity(0);
+
+        // 1. Simulate truce-standalone Space press flipping host transport.playing = true.
+        {
+            let inputs: [&[f32]; 2] = [&in_l, &in_r];
+            let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut buf = AudioBuffer::from_slices_checked(&inputs, &mut outputs, 128);
+            let transport = TransportInfo {
+                playing: true,
+                position_samples: 0,
+                ..TransportInfo::default()
+            };
+            let mut ctx = ProcessContext::new(&transport, sr, 128, &mut out_events);
+            SoralusPlugin::process(&mut state, &params, &mut buf, &events, &mut ctx);
+        }
+        assert!(params.shared.is_standalone_playing());
+        assert!(!params.shared.is_daw_playing());
+
+        // 2. Seek playhead marker to 1.0s while shell transport.playing is STILL true at pos 128.
+        let target_pos = 48_000_i64;
+        params.shared.seek_playhead(target_pos);
+        {
+            let inputs: [&[f32]; 2] = [&in_l, &in_r];
+            let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut buf = AudioBuffer::from_slices_checked(&inputs, &mut outputs, 128);
+            let transport = TransportInfo {
+                playing: true,
+                position_samples: 128,
+                ..TransportInfo::default()
+            };
+            let mut ctx = ProcessContext::new(&transport, sr, 128, &mut out_events);
+            SoralusPlugin::process(&mut state, &params, &mut buf, &events, &mut ctx);
+        }
+        assert_eq!(
+            params.shared.playhead_samples(),
+            target_pos + 128,
+            "playhead must follow seek target, not unseekable truce-standalone daw_pos"
+        );
+
+        // 3. Clicking Stop in UI must stop audio even while shell transport.playing remains true.
+        params
+            .shared
+            .send_audio_command(soralus_core::AudioCommand::StandaloneStop);
+        {
+            let inputs: [&[f32]; 2] = [&in_l, &in_r];
+            let mut outputs: [&mut [f32]; 2] = [&mut out_l, &mut out_r];
+            let mut buf = AudioBuffer::from_slices_checked(&inputs, &mut outputs, 128);
+            let transport = TransportInfo {
+                playing: true,
+                position_samples: 256,
+                ..TransportInfo::default()
+            };
+            let mut ctx = ProcessContext::new(&transport, sr, 128, &mut out_events);
+            SoralusPlugin::process(&mut state, &params, &mut buf, &events, &mut ctx);
+        }
+        assert!(!params.shared.is_standalone_playing());
+        assert!(
+            out_l.iter().all(|&s| s.abs() < 1e-6),
+            "stopped playback must emit silence"
+        );
+
+        set_desktop_app_host(false);
     }
 }

@@ -71,6 +71,17 @@ struct AuditionVoice {
     cached_pan: f32,
 }
 
+/// Real-time piano reference tone voice triggered when clicking the piano-roll keyboard.
+#[derive(Clone, Copy)]
+struct PianoKeyVoice {
+    freq_hz: f32,
+    phases: [f32; 4],
+    elapsed_samples: usize,
+    releasing: bool,
+    release_gain: f32,
+    cached_sample: f32,
+}
+
 /// Real-time lock-free audio renderer for Soralus (zero heap allocations in `render_sample`).
 pub struct RenderEngine {
     plan: Arc<RenderPlan>,
@@ -83,6 +94,8 @@ pub struct RenderEngine {
     standalone_loop_end: i64,
     /// Active one-shot audition preview voice.
     audition: Option<AuditionVoice>,
+    /// Active piano keyboard key preview voice.
+    piano_key: Option<PianoKeyVoice>,
     /// Precomputed Hann window table (`GRAIN_SAMPLES`) so `process()` does zero trig.
     hann: [f32; GRAIN_SAMPLES],
     /// Precomputed 1-period cosine wavetable (`COS_TABLE_LEN`) for zero-trig harmonic synthesis.
@@ -123,6 +136,7 @@ impl RenderEngine {
             standalone_loop_start: 0,
             standalone_loop_end: 0,
             audition: None,
+            piano_key: None,
             hann,
             cos_table,
             voice_pool: [HarmonicVoiceState::default(); MAX_RT_VOICES],
@@ -136,25 +150,58 @@ impl RenderEngine {
         }
     }
 
+    fn total_plan_samples(&self) -> i64 {
+        (self.plan.total_duration_seconds * self.sample_rate)
+            .round()
+            .max(0.0) as i64
+    }
+
     pub fn set_plan(&mut self, plan: Arc<RenderPlan>) {
+        let prev_dur = self.plan.total_duration_seconds;
+        let next_dur = plan.total_duration_seconds;
         self.plan = plan;
-        if self.standalone_loop_end <= self.standalone_loop_start {
+        // Reset custom loop range when switching to a different-length document/track
+        // so seeking past a previously shorter track never wraps prematurely.
+        if (next_dur - prev_dur).abs() > 1e-3 {
             self.standalone_loop_start = 0;
-            self.standalone_loop_end =
-                (self.plan.total_duration_seconds * self.sample_rate).round() as i64;
+            self.standalone_loop_end = 0;
+        }
+        let total = self.total_plan_samples();
+        if total > 0 {
+            self.standalone_position_samples = self.standalone_position_samples.clamp(0, total);
+        } else {
+            self.standalone_position_samples = 0;
         }
     }
 
     pub fn apply_command(&mut self, cmd: AudioCommand) {
         match cmd {
             AudioCommand::StandalonePlay => {
+                let total = self.total_plan_samples();
+                if total > 0 && self.standalone_position_samples >= total {
+                    self.standalone_position_samples = 0;
+                }
+                self.audition = None;
                 self.standalone_playing = true;
+                self.reset_voice_continuity();
             }
             AudioCommand::StandaloneStop => {
                 self.standalone_playing = false;
+                self.audition = None;
+                self.reset_voice_continuity();
             }
             AudioCommand::StandaloneSeek(pos) => {
-                self.standalone_position_samples = pos.max(0);
+                let total = self.total_plan_samples();
+                let clamped = if total > 0 {
+                    pos.clamp(0, total)
+                } else {
+                    pos.max(0)
+                };
+                self.standalone_position_samples = clamped;
+                if total > 0 && clamped >= total {
+                    self.standalone_playing = false;
+                }
+                self.audition = None;
                 self.reset_voice_continuity();
             }
             AudioCommand::StandaloneSetLoop {
@@ -198,11 +245,28 @@ impl RenderEngine {
                     cached_pan: 0.0,
                 });
             }
+            AudioCommand::AuditionPianoKey { midi_note } => {
+                let freq_hz = 440.0 * 2.0_f32.powf((f32::from(midi_note) - 69.0) / 12.0);
+                self.piano_key = Some(PianoKeyVoice {
+                    freq_hz,
+                    phases: [0.0; 4],
+                    elapsed_samples: 0,
+                    releasing: false,
+                    release_gain: 1.0,
+                    cached_sample: 0.0,
+                });
+            }
+            AudioCommand::StopPianoKey => {
+                if let Some(voice) = &mut self.piano_key {
+                    voice.releasing = true;
+                }
+            }
         }
     }
 
     fn reset_voice_continuity(&mut self) {
         for v in &mut self.voice_pool {
+            v.in_use = false;
             v.last_timeline_sample = i64::MIN;
             v.cached_sample_pos = i64::MIN;
             v.smoothed_corr_st = 0.0;
@@ -228,7 +292,7 @@ impl RenderEngine {
         }
         // Prefer an unused or stale slot before evicting round-robin.
         for (idx, v) in self.voice_pool.iter().enumerate() {
-            if !v.in_use || (timeline_sample - v.last_timeline_sample).abs() > 4 {
+            if !v.in_use || timeline_sample.abs_diff(v.last_timeline_sample) > 4 {
                 self.voice_pool[idx] = HarmonicVoiceState {
                     in_use: true,
                     region_id,
@@ -318,7 +382,17 @@ impl RenderEngine {
                         continue;
                     }
                     let local_pos = src_pos - shifted_start as f64;
-                    let edge_fade = boundary_fade(local_pos, blob.duration_samples as f64, 64.0);
+                    let edge_fade = blob.harmonic_track.as_ref().map_or_else(
+                        || boundary_fade(local_pos, blob.duration_samples as f64, 256.0),
+                        |track| {
+                            cola_blob_envelope(
+                                local_pos,
+                                track.frames.len(),
+                                track.window_size,
+                                track.hop_size,
+                            )
+                        },
+                    );
 
                     if blob.muted {
                         // In monophonic Melodic mode, muting a note also gates its unshared residual bed.
@@ -448,7 +522,7 @@ impl RenderEngine {
         let fr0 = &track.frames[f0_idx];
         let fr1 = &track.frames[f1_idx];
 
-        let continuous = voice.last_timeline_sample == timeline_sample - 1;
+        let continuous = timeline_sample.checked_sub(1) == Some(voice.last_timeline_sample);
         if !continuous {
             for h in 0..MAX_HARMONICS {
                 voice.phases[h] = (fr0.phases[h] / TAU).rem_euclid(1.0);
@@ -626,6 +700,59 @@ impl RenderEngine {
         out
     }
 
+    /// Evaluate the piano keyboard reference voice (warm 4-harmonic decay, zero trig/allocs).
+    fn sample_piano_key(&mut self, channel: usize, advance: bool) -> f32 {
+        const HARM_AMP: [f32; 4] = [1.0, 0.34, 0.14, 0.06];
+        const HARM_DECAY: [f32; 4] = [2.2, 4.8, 8.0, 12.0];
+
+        let Some(voice) = &mut self.piano_key else {
+            return 0.0;
+        };
+        let sr = self.sample_rate.max(1.0) as f32;
+        if channel == 0 {
+            let t = voice.elapsed_samples as f32 / sr;
+            if t >= 1.6 || voice.release_gain < 1e-4 {
+                voice.cached_sample = 0.0;
+                if advance {
+                    self.piano_key = None;
+                }
+                return 0.0;
+            }
+
+            let attack = (t / 0.004).min(1.0);
+            let nyquist = sr * 0.45;
+            let inv_sr = 1.0 / sr;
+
+            let mut sum = 0.0_f32;
+            for h in 0..4 {
+                let fh = voice.freq_hz * (h + 1) as f32;
+                if fh >= nyquist {
+                    break;
+                }
+                let mut p = voice.phases[h] + fh * inv_sr;
+                p -= p.floor();
+                voice.phases[h] = p;
+                let env = (-t * HARM_DECAY[h]).exp();
+                sum += HARM_AMP[h] * env * lookup_cos(&self.cos_table, p);
+            }
+
+            voice.cached_sample = sum * attack * voice.release_gain * 0.24;
+        }
+
+        let out = voice.cached_sample;
+        if advance {
+            voice.elapsed_samples += 1;
+            if voice.releasing {
+                let release_coeff = (-1.0 / (0.09 * sr)).exp();
+                voice.release_gain *= release_coeff;
+            }
+            if voice.elapsed_samples as f32 / sr >= 1.6 || voice.release_gain < 1e-4 {
+                self.piano_key = None;
+            }
+        }
+        out
+    }
+
     /// Process a single audio sample (zero heap allocations).
     ///
     /// - When `daw_playing` is true and ARA/Transfer regions exist, renders regions at `daw_sample_pos + frame_offset`.
@@ -659,6 +786,7 @@ impl RenderEngine {
         }
 
         sample += self.sample_audition(channel, is_last_channel);
+        sample += self.sample_piano_key(channel, is_last_channel);
 
         if is_last_channel && self.standalone_playing && has_regions && !daw_playing {
             self.standalone_position_samples += 1;
@@ -716,8 +844,14 @@ fn step_harmonic_oscillators(
     let apply_formant = (pitch_ratio - 1.0).abs() > 1e-4 || (formant_ratio - 1.0).abs() > 1e-4;
     let mut env_interp = [1e-6_f32; ENVELOPE_BINS];
     if apply_formant {
-        for b in 0..ENVELOPE_BINS {
-            env_interp[b] = fr0.envelope[b] + (fr1.envelope[b] - fr0.envelope[b]) * frac;
+        if fr0.f0_hz > 20.0 && fr1.f0_hz > 20.0 {
+            for b in 0..ENVELOPE_BINS {
+                env_interp[b] = fr0.envelope[b] + (fr1.envelope[b] - fr0.envelope[b]) * frac;
+            }
+        } else if fr0.f0_hz > 20.0 {
+            env_interp = fr0.envelope;
+        } else {
+            env_interp = fr1.envelope;
         }
     }
 
@@ -834,6 +968,23 @@ fn lerp_sample(buf: &[f32], pos: f64) -> f32 {
     let i1 = (i0 + 1).min(buf.len() - 1);
     let frac = (pos - i0 as f64) as f32;
     buf[i0] + (buf[i1] - buf[i0]) * frac
+}
+
+/// Exact continuous-integral COLA envelope matching `synthesize_exact_harmonic_blob`:
+/// rises `C^2`-smoothly from `0 -> 1` over `[0..win_size]` and falls `1 -> 0` over
+/// `[num_frames * hop_size .. num_frames * hop_size + win_size]`, partitioning unity
+/// (`env_A + env_B == 1.0`) across adjacent overlapping note blobs with zero clicks.
+#[inline]
+fn cola_blob_envelope(local_pos: f64, num_frames: usize, win_size: usize, hop_size: usize) -> f32 {
+    if num_frames == 0 || win_size == 0 || hop_size == 0 {
+        return 1.0;
+    }
+    let w = win_size as f64;
+    let span = (num_frames * hop_size) as f64;
+    let u_hi = (local_pos / w).clamp(0.0, 1.0);
+    let u_lo = ((local_pos - span) / w).clamp(0.0, 1.0);
+    let cdf = |u: f64| u - (std::f64::consts::TAU * u).sin() / std::f64::consts::TAU;
+    (cdf(u_hi) - cdf(u_lo)).clamp(0.0, 1.0) as f32
 }
 
 #[inline]
@@ -1532,6 +1683,245 @@ mod tests {
         assert!(
             human_std > hard_std * 1.8,
             "Humanize 100% should preserve sustained vibrato vs hard-tune (human_std={human_std:.4} vs hard_std={hard_std:.4})"
+        );
+    }
+
+    #[test]
+    fn seeking_across_longer_track_after_short_track_and_stop_silences_audio() {
+        let sr = 48_000.0;
+        let short_len = (sr * 0.5) as usize;
+        let long_len = (sr * 3.0) as usize;
+
+        let short_src =
+            AudioSourceData::new(1, "short".into(), sr, vec![vec![0.25_f32; short_len]]);
+        let short_doc = build_single_source_doc(short_src);
+
+        // Build a 3-second file with distinct silence in the middle (1.0s..2.0s) and tone at 2.0s..3.0s.
+        let mut long_samples = vec![0.0_f32; long_len];
+        for (i, slot) in long_samples.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            if t < 1.0 {
+                *slot = 0.4 * (TAU * 220.0 * t).sin();
+            } else if t >= 2.0 {
+                *slot = 0.6 * (TAU * 440.0 * t).sin();
+            }
+        }
+        let long_src = AudioSourceData::new(2, "long".into(), sr, vec![long_samples]);
+        let long_doc = build_single_source_doc(long_src);
+
+        let mut engine = RenderEngine::new(44_100.0);
+        engine.set_plan(short_doc.build_render_plan());
+        // Switch sample rate (e.g. macOS CoreAudio 48 kHz) and load a longer track.
+        engine.set_sample_rate(sr);
+        engine.set_plan(long_doc.build_render_plan());
+        engine.apply_command(AudioCommand::StandalonePlay);
+
+        // Seek past the old 0.5s track length into the 1.2s silent section; must NOT wrap to 0:00!
+        let seek_silent = (sr * 1.2) as i64;
+        engine.apply_command(AudioCommand::StandaloneSeek(seek_silent));
+        let settings = PitchCorrectionSettings::default();
+        let mut max_amp = 0.0_f32;
+        for i in 0..512 {
+            let s = engine.render_sample(false, 0, i, 0, true, 0.0, settings, 1.0);
+            max_amp = max_amp.max(s.abs());
+        }
+        assert!(
+            max_amp < 1e-4,
+            "expected silence after seeking to 1.2s (not wrapping to 0:00), got max_amp={max_amp}"
+        );
+        assert_eq!(engine.standalone_position_samples(), seek_silent + 512);
+
+        // Seek into the 2.2s loud section; must immediately render the 440 Hz tone.
+        let seek_loud = (sr * 2.2) as i64;
+        engine.apply_command(AudioCommand::StandaloneSeek(seek_loud));
+        let mut loud_peak = 0.0_f32;
+        for i in 0..512 {
+            let s = engine.render_sample(false, 0, i, 0, true, 0.0, settings, 1.0);
+            loud_peak = loud_peak.max(s.abs());
+        }
+        assert!(
+            loud_peak > 0.3,
+            "expected audio at 2.2s after seek, got loud_peak={loud_peak}"
+        );
+
+        // Seeking to or past the end stops playback cleanly instead of wrapping to 0:00.
+        engine.apply_command(AudioCommand::StandaloneSeek(long_len as i64 + 10_000));
+        assert!(!engine.standalone_playing());
+        assert_eq!(engine.standalone_position_samples(), long_len as i64);
+
+        // StandaloneStop immediately silences playback.
+        engine.apply_command(AudioCommand::StandaloneSeek(0));
+        engine.apply_command(AudioCommand::StandalonePlay);
+        engine.apply_command(AudioCommand::StandaloneStop);
+        assert!(!engine.standalone_playing());
+        let stopped_peak = (0..256)
+            .map(|i| {
+                engine
+                    .render_sample(false, 0, i, 0, true, 0.0, settings, 1.0)
+                    .abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            stopped_peak < 1e-6,
+            "expected silence when stopped, got {stopped_peak}"
+        );
+    }
+
+    #[test]
+    fn piano_key_audition_plays_correct_pitch_and_releases_cleanly() {
+        let sr = 48_000.0;
+        let mut engine = RenderEngine::new(sr);
+        let settings = PitchCorrectionSettings::default();
+
+        // Trigger A4 (MIDI 69 = 440 Hz) even with no loaded audio regions.
+        engine.apply_command(AudioCommand::AuditionPianoKey { midi_note: 69 });
+        let tone: Vec<f32> = (0..8192)
+            .map(|i| engine.render_sample(false, 0, i, 0, true, 0.0, settings, 1.0))
+            .collect();
+
+        let e_440 = band_energy_at_hz(&tone, sr as f32, 440.0, 20.0);
+        let e_300 = band_energy_at_hz(&tone, sr as f32, 300.0, 20.0);
+        assert!(
+            e_440 > e_300 * 20.0 && e_440 > 1.0,
+            "expected strong 440 Hz tone for MIDI 69 (e_440={e_440}, e_300={e_300})"
+        );
+
+        // Releasing the key fades smoothly to silence.
+        engine.apply_command(AudioCommand::StopPianoKey);
+        let mut tail_peak = 0.0_f32;
+        for i in 0..(sr as usize) {
+            let s = engine.render_sample(false, 0, i, 0, true, 0.0, settings, 1.0);
+            if i > (sr * 0.9) as usize {
+                tail_peak = tail_peak.max(s.abs());
+            }
+        }
+        assert!(
+            tail_peak < 1e-4,
+            "expected piano key voice to decay to silence after release, got {tail_peak}"
+        );
+    }
+
+    #[test]
+    fn seeking_after_active_harmonic_voice_does_not_overflow_voice_pool() {
+        let sr = 48_000.0;
+        let len = (sr * 0.8) as usize;
+        // Two consecutive voiced notes (220 Hz then 330 Hz) so seeking switches active blob IDs.
+        let samples: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let f0 = if i < len / 2 { 220.0 } else { 330.0 };
+                0.4 * (TAU * f0 * t).sin() + 0.15 * (TAU * f0 * 2.0 * t).sin()
+            })
+            .collect();
+
+        let mut src = AudioSourceData::new(77, "seek_overflow".into(), sr, vec![samples]);
+        let res = analyze_audio_source_full(
+            &src,
+            AnalysisConfig::for_algorithm(AlgorithmMode::Melodic),
+            |_| {},
+        );
+        apply_analysis_result(&mut src, AlgorithmMode::Melodic, res);
+        let doc = build_single_source_doc(src);
+
+        let mut engine = RenderEngine::new(sr);
+        engine.set_plan(doc.build_render_plan());
+        engine.apply_command(AudioCommand::StandalonePlay);
+
+        // Pitch center > 0 forces the harmonic voice pool (`acquire_voice_slot`) path.
+        let settings = PitchCorrectionSettings::with_pitch_and_formant(1.0, 0.0);
+        for i in 0..2048 {
+            let _ = engine.render_sample(false, 0, i, 0, true, 0.0, settings, 1.0);
+        }
+
+        // Seek resets `last_timeline_sample = i64::MIN`; allocating a slot for the next blob must not overflow.
+        engine.apply_command(AudioCommand::StandaloneSeek((len / 2 + 1024) as i64));
+        let mut peak = 0.0_f32;
+        for i in 0..2048 {
+            peak = peak.max(
+                engine
+                    .render_sample(false, 0, i, 0, true, 0.0, settings, 1.0)
+                    .abs(),
+            );
+        }
+        assert!(peak > 0.05, "expected audio after seek, got peak={peak}");
+    }
+
+    #[test]
+    fn adjacent_pitch_shifted_blobs_have_zero_boundary_clicks_or_residual_cliffs() {
+        let sr = 48_000.0;
+        let len = (sr * 0.9) as usize;
+        // Continuous 3-note legato vocal phrase ("na-na-na") with no silence gaps between notes.
+        let mut phase = 0.0_f64;
+        let mut samples = Vec::with_capacity(len);
+        for i in 0..len {
+            let t = i as f64 / sr;
+            let hz = if t < 0.3 {
+                261.63
+            } else if t < 0.6 {
+                329.63
+            } else {
+                392.00
+            };
+            let env = (i as f32 / 600.0).min(1.0) * ((len - i) as f32 / 600.0).min(1.0);
+            phase += std::f64::consts::TAU * hz / sr;
+            let s = 0.45 * (phase as f32).sin()
+                + 0.22 * (2.0 * phase as f32).sin()
+                + 0.12 * (3.0 * phase as f32).sin();
+            samples.push(s * env);
+        }
+
+        let orig_max_diff = samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+
+        let mut src = AudioSourceData::new(88, "legato_phrase".into(), sr, vec![samples]);
+        let res = analyze_audio_source_full(
+            &src,
+            AnalysisConfig::for_algorithm(AlgorithmMode::Melodic),
+            |_| {},
+        );
+        assert!(
+            res.blobs.len() >= 3,
+            "expected at least 3 legato blobs, got {}",
+            res.blobs.len()
+        );
+        // Residual must NOT contain 1-sample cliff discontinuities at blob edges!
+        let res_max_diff = res.residual[0]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            res_max_diff < orig_max_diff * 1.35 + 0.02,
+            "residual has boundary click/cliff: res_max_diff={res_max_diff:.4} vs orig_max_diff={orig_max_diff:.4}"
+        );
+
+        apply_analysis_result(&mut src, AlgorithmMode::Melodic, res);
+        let mut doc = build_single_source_doc(src);
+
+        // Pitch-shift the middle note by +2 semitones while leaving neighbors unedited (worst-case transition!).
+        let mid_blob_id = doc.sources[&88].detected_blobs[1].id;
+        doc.modifications.get_mut(&88).unwrap().edits.insert(
+            mid_blob_id,
+            NoteBlobEdit {
+                blob_id: mid_blob_id,
+                pitch_offset_semitones: 2.0,
+                fine_cents: 0.0,
+                formant_shift_semitones: 0.0,
+                time_offset_samples: 0,
+                gain_db: 0.0,
+                muted: false,
+            },
+        );
+
+        let rendered = render_document_mono(&doc, sr, len, 0.5, 0.0);
+        let out_max_diff = rendered
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            out_max_diff < orig_max_diff * 1.8 + 0.03,
+            "rendered legato transition has click/bip: out_max_diff={out_max_diff:.4} vs orig_max_diff={orig_max_diff:.4}"
         );
     }
 }

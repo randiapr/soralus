@@ -228,6 +228,12 @@ pub(crate) fn draw_inspector_bar(
                         }
                     }
                 }
+            } else if let Some(progress) = shared.loading_progress() {
+                let pct = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+                ui.label(
+                    RichText::new(format!("{} ({pct}%)", progress.label))
+                        .color(Palette::ACCENT_CYAN),
+                );
             } else {
                 let banner_text = editor.status_banner.lock().ok().and_then(|g| g.clone());
                 if let Some(msg) = banner_text {

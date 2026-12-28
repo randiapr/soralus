@@ -23,5 +23,7 @@ pub use model::{
     PlaybackRegionId, RenderBlob, RenderPlan, RenderRegion, SibilanceSpan, SoralusDocument,
     TempoMap, TempoPoint, TimeSignaturePoint, VocalInputType, midi_to_note_name,
 };
-pub use shared::{AudioCommand, SoralusSharedState, TRANSFER_CHUNK_FRAMES, TransferChunk};
+pub use shared::{
+    AudioCommand, LoadingProgress, SoralusSharedState, TRANSFER_CHUNK_FRAMES, TransferChunk,
+};
 pub use synth::RenderEngine;
